@@ -20,4 +20,5 @@ add_triton_library(CommonIRToHIVM
   MLIRTensorDialect
   MLIRBufferizationDialect
   MLIRArithDialect
+  MLIRMathDialect
 )
