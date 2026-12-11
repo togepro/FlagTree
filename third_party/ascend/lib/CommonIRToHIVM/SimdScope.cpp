@@ -22,6 +22,17 @@ static bool supportedElement(Type ty) {
          ty.isInteger(16) || ty.isInteger(32) || ty.isInteger(64);
 }
 
+// A vector register is 2048 bits, except that 64-bit lanes span 4096 bits
+// (matching IsAllowedAVEBitsVector and the reference's full-register lane
+// counts).  Returns 0 for an element type without a register width.
+static int64_t fullRegisterLanes(Type elem) {
+  if (!elem.isIntOrFloat())
+    return 0;
+  int64_t bits = elem.getIntOrFloatBitWidth();
+  int64_t width = bits == 64 ? 4096 : 2048;
+  return width / bits;
+}
+
 static bool supportedBuffer(Value value, bool reading) {
   auto ty = dyn_cast<MemRefType>(value.getType());
   if (!ty || ty.getRank() != 1 || !ty.hasStaticShape())
@@ -35,13 +46,14 @@ static bool supportedBuffer(Value value, bool reading) {
   auto elem = ty.getElementType();
   if (!supportedElement(elem))
     return false;
-  if (ty.getDimSize(0) * elem.getIntOrFloatBitWidth() > 2048)
+  int64_t lanes = ty.getDimSize(0);
+  int64_t full = fullRegisterLanes(elem);
+  if (full == 0)
     return false;
-  // Reading is register-wide; writing additionally allows the narrow bf16
-  // packed-store form used by the PR's narrowing path.
-  if (!reading && !(elem.isF32() || elem.isBF16() || elem.isF16() ||
-                    elem.isInteger(8) || elem.isInteger(16) ||
-                    elem.isInteger(32) || elem.isInteger(64)))
+  // vlds fills a whole register, so a short view would leave the upper lanes
+  // undefined.  vsts is an element-granular masked store, so it may be
+  // narrower (the bf16 narrowing path stores 64 of 128 lanes) but never wider.
+  if (reading ? lanes != full : lanes > full)
     return false;
   return true;
 }
@@ -52,8 +64,11 @@ static bool supportedBuffer(Value value, bool reading) {
 // would need byte-address scaling that the i1 memref does not express.
 static bool isPredicateBuffer(Value value) {
   auto ty = dyn_cast<MemRefType>(value.getType());
-  return ty && ty.getRank() == 1 && ty.hasStaticShape() &&
-         ty.getElementType().isInteger(1) && ty.getLayout().isIdentity();
+  if (!ty || ty.getRank() != 1 || !ty.hasStaticShape() ||
+      !ty.getElementType().isInteger(1) || !ty.getLayout().isIdentity())
+    return false;
+  auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(ty.getMemorySpace());
+  return space && space.getAddressSpace() == hivm::AddressSpace::UB;
 }
 
 // The hardware density is the inverse of the logical lane count: a 256-lane
@@ -82,6 +97,17 @@ static Value resolveTile(OpBuilder &builder, IRMapping &values, Value v,
                          Location loc) {
   if (Value mapped = values.lookupOrNull(v))
     return mapped;
+  // A scope-external tt.splat of a runtime scalar (e.g. tl.full(..., pid)) is
+  // broadcast at the use; the scalar is captured by the outlined region.
+  if (auto splat = v.getDefiningOp<triton::SplatOp>()) {
+    auto ty = dyn_cast<RankedTensorType>(splat.getType());
+    if (!ty || !ty.getElementType().isIntOrFloat() ||
+        ty.getElementType().isInteger(1))
+      return Value();
+    return builder.create<VFBroadcastScalarOp>(loc, vectorTypeFor(ty),
+                                               splat.getSrc())
+        .getResult();
+  }
   auto cst = v.getDefiningOp<arith::ConstantOp>();
   if (!cst)
     return Value();
@@ -244,7 +270,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
         ave->setAttr("functionType", FunctionDistTypeAttr::get(ctx, *dens));
         replacement = ave.getResult(0);
       } else {
-        if (!supportedBuffer(base, true)) return fail("vload requires a contiguous UB view");
+        if (!supportedBuffer(base, true)) return fail("vload requires a full-register contiguous UB view");
         auto vecTy = vectorTypeFor(tensorTy);
         auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
         replacement = builder.create<VFLoadOp>(at, vecTy, base, zero).getResult(0);
@@ -281,6 +307,11 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       } else if (isa<arith::MulFOp, arith::MulIOp>(op)) {
         replacement = builder.create<VFMulOp>(at, vecTy, lhs, rhs, mask);
       } else if (isa<arith::DivFOp, arith::DivSIOp, arith::DivUIOp>(op)) {
+        // AVE_VFDivOp admits only I16/I32/I64/F16/F32 lanes.
+        auto elem = vecTy.getElementType();
+        if (!(elem.isF16() || elem.isF32() || elem.isInteger(16) ||
+              elem.isInteger(32) || elem.isInteger(64)))
+          return fail("SIMD division requires i16/i32/i64/f16/f32 lanes");
         auto div = builder.create<VFDivOp>(at, vecTy, lhs, rhs, mask);
         if (isa<arith::DivUIOp>(op)) div.setCast(hivm::TypeFn::cast_unsigned);
         replacement = div;
@@ -290,11 +321,15 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
         replacement = builder.create<VFOrOp>(at, vecTy, lhs, rhs, mask);
       } else if (isa<arith::XOrIOp>(op)) {
         replacement = builder.create<VFXorOp>(at, vecTy, lhs, rhs, mask);
-      } else if (isa<arith::MaximumFOp, arith::MaxNumFOp, arith::MaxSIOp>(op)) {
+      } else if (isa<arith::MaximumFOp, arith::MinimumFOp>(op)) {
+        // vmax/vmin follow the NaN-suppressing maxNum/minNum contract; the
+        // IEEE propagate-NaN forms have no AVE equivalent here.
+        return fail("maximumf/minimumf (propagate_nan=ALL) is unsupported in a SIMD scope");
+      } else if (isa<arith::MaxNumFOp, arith::MaxSIOp>(op)) {
         replacement = builder.create<VFMaxOp>(at, vecTy, lhs, rhs, mask);
       } else if (isa<arith::MaxUIOp>(op)) {
         replacement = builder.create<VMaxUIOp>(at, vecTy, lhs, rhs, mask);
-      } else if (isa<arith::MinimumFOp, arith::MinNumFOp, arith::MinSIOp>(op)) {
+      } else if (isa<arith::MinNumFOp, arith::MinSIOp>(op)) {
         replacement = builder.create<VFMinOp>(at, vecTy, lhs, rhs, mask);
       } else {
         replacement = builder.create<VMinUIOp>(at, vecTy, lhs, rhs, mask);

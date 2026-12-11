@@ -55,9 +55,9 @@ branch extends the whitelist with:
 | `arith.subf` / `subi` | `ave.hir.vsub` |
 | `arith.mulf` / `muli` | `ave.hir.vmul` |
 | `arith.divf` / `divsi` / `divui` | `ave.hir.vdiv` |
-| `arith.maximumf` / `maxnumf` / `maxsi` | `ave.hir.vmax` |
+| `arith.maxnumf` / `maxsi` | `ave.hir.vmax` |
 | `arith.maxui` | unsigned `vmax` |
-| `arith.minimumf` / `minnumf` / `minsi` | `ave.hir.vmin` |
+| `arith.minnumf` / `minsi` | `ave.hir.vmin` |
 | `arith.minui` | unsigned `vmin` |
 | `arith.andi` / `ori` / `xori` | `ave.hir.vand` / `vor` / `vxor` |
 | `arith.shli` / `shrsi` / `shrui` | `ave.hir.vshl` / `vshr` |
@@ -67,14 +67,26 @@ branch extends the whitelist with:
 | `arith.cmpf` / `cmpi` | `ave.hir.vcmp` |
 | `arith.select` | `ave.hir.vsel` |
 
+`arith.maximumf` / `minimumf` (the IEEE propagate-NaN forms, requested with
+`tl.maximum(..., propagate_nan=ALL)`) are rejected: the AVE `vmax`/`vmin`
+machine ops follow the NaN-suppressing maxNum/minNum contract, so only the
+`maxnumf`/`minnumf` forms are mapped.  Integer `maxsi`/`minsi` also use
+`vmax`/`vmin`; unsigned integers use `vumax`/`vumin`.  Division follows
+`AVE_VFDivOp` and requires `i16`/`i32`/`i64`/`f16`/`f32` lanes — `i8` and `bf16`
+division is rejected rather than producing an op that fails the AVE verifier.
+
 Scalar-immediate forms such as `x + 3.0`, `x * 2.0`, `x & 0xFF`, or `x << 2`
 are handled by recognising the scalar `tt.splat` and materialising an AVE
-scalar broadcast; the ordinary vector-vector pattern then applies.
+scalar broadcast; the ordinary vector-vector pattern then applies.  A `tt.splat`
+of a runtime scalar that was created before the `tle.scope` block is broadcast
+at its use as well.
 
 The element type and lane count are derived from the UB buffer/tensor: f32/i32
-use 64 lanes, f16/bf16/i16 use 128, i8 uses 256, and i64 uses 32, with the
-2048-bit register limit enforced by the verifier.  The loop-carried-value and
-nesting restrictions still match the PR.
+use 64 lanes, f16/bf16/i16 use 128, i8 uses 256, and i64 uses 64 (64-bit lanes
+span 4096 bits).  A load must cover a whole register, because `vlds` fills one;
+a store is an element-granular masked store and may be narrower (the bf16
+narrowing path stores 64 of 128 lanes) but never wider.  The loop-carried-value
+and nesting restrictions still match the PR.
 
 ## Masked and interleaved register access
 

@@ -316,3 +316,60 @@ def test_simd_predicate_buffer_numeric(dtype, torch_dtype, tile, expected):
                                           SPACE=SPACE,
                                           DT=dtype)
     torch.testing.assert_close(out, torch.where(a > b, a, b), atol=0, rtol=0)
+
+
+@triton.jit
+def _simd_i8_div_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+    pid = tl.program_id(0)
+    a = tle.dsa.alloc((BLOCK, ), tl.int8, SPACE)
+    b = tle.dsa.alloc((BLOCK, ), tl.int8, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), tl.int8, SPACE)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tle.dsa.copy(A + offs, a, [BLOCK])
+    tle.dsa.copy(B + offs, b, [BLOCK])
+    with tle.scope("simd"):
+        for off in tl.range(0, BLOCK, TILE):
+            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
+            bv = tle.vload(tle.dsa.subview(b, (off, ), (TILE, ), (1, )))
+            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), av // bv)
+    tle.dsa.copy(z, O + offs, [BLOCK])
+
+
+def test_simd_rejects_i8_division(capfd):
+    """AVE_VFDivOp has no I8 form; integer // keeps its i8 type, so reject it.
+
+    The diagnostic is emitted by the MLIR pass, so it lands on stderr rather
+    than in the raised exception.
+    """
+    block, tile, n = 256, 256, 1024
+    torch.manual_seed(0)
+    a = torch.randint(-128, 127, (n, ), device=DEVICE, dtype=torch.int8)
+    b = torch.randint(1, 127, (n, ), device=DEVICE, dtype=torch.int8)
+    out = torch.empty_like(a)
+    with pytest.raises(Exception):
+        _simd_i8_div_kernel.warmup(a,
+                                   b,
+                                   out,
+                                   BLOCK=block,
+                                   TILE=tile,
+                                   SPACE=SPACE,
+                                   grid=(n // block, ))
+    assert "SIMD division requires" in capfd.readouterr().err
+
+
+def test_simd_rejects_partial_register_load(capfd):
+    """vlds fills a whole register, so a 32-lane f32 view must be rejected."""
+    block, n = 256, 1024
+    torch.manual_seed(0)
+    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    out = torch.empty(n, device=DEVICE, dtype=torch.bfloat16)
+    with pytest.raises(Exception):
+        _simd_bf16_kernel.warmup(a,
+                                 b,
+                                 out,
+                                 BLOCK=block,
+                                 TILE=32,
+                                 SPACE=SPACE,
+                                 grid=(n // block, ))
+    assert "full-register" in capfd.readouterr().err
