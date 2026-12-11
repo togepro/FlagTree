@@ -46,6 +46,32 @@ static bool supportedBuffer(Value value, bool reading) {
   return true;
 }
 
+// A predicate buffer is a whole rank-one i1 UB allocation: the element type is
+// the dispatch key because i1 is not a data element in AVE.  Subviews are not
+// accepted: pld/pst address the packed register from its base, so a bit-window
+// would need byte-address scaling that the i1 memref does not express.
+static bool isPredicateBuffer(Value value) {
+  auto ty = dyn_cast<MemRefType>(value.getType());
+  return ty && ty.getRank() == 1 && ty.hasStaticShape() &&
+         ty.getElementType().isInteger(1) && ty.getLayout().isIdentity();
+}
+
+// The hardware density is the inverse of the logical lane count: a 256-lane
+// predicate is one packed bit per data byte (pb8), 128 lanes are pb16, and 64
+// lanes are pb32.
+static std::optional<FunctionDistType> predicateDensity(int64_t lanes) {
+  switch (lanes) {
+  case 256:
+    return FunctionDistType::PB8;
+  case 128:
+    return FunctionDistType::PB16;
+  case 64:
+    return FunctionDistType::PB32;
+  default:
+    return std::nullopt;
+  }
+}
+
 static VectorType vectorTypeFor(RankedTensorType ty) {
   return VectorType::get(ty.getShape(), ty.getElementType());
 }
@@ -177,11 +203,27 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       replacement = vec.getResult(0);
     } else if (auto load = dyn_cast<tile::VLoadOp>(op)) {
       Value base = op->getOperand(0);
-      if (!supportedBuffer(base, true)) return fail("vload requires a contiguous UB view");
       auto tensorTy = cast<RankedTensorType>(load.getResult().getType());
-      auto vecTy = vectorTypeFor(tensorTy);
-      auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
-      replacement = builder.create<VFLoadOp>(at, vecTy, base, zero).getResult(0);
+      if (cast<MemRefType>(base.getType()).getElementType().isInteger(1)) {
+        // tle.vload on an i1 buffer is a packed-predicate load (pld).
+        if (!isPredicateBuffer(base))
+          return fail("predicate vload requires a whole rank-one i1 UB buffer");
+        auto dens = predicateDensity(tensorTy.getShape()[0]);
+        if (!dens)
+          return fail("predicate vload requires 64, 128 or 256 lanes");
+        auto maskTy = VectorType::get(tensorTy.getShape(), builder.getI1Type());
+        auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+        // The plain builder already selects LoadDist::NORM, which is what a
+        // packed predicate load wants; only the density is extra.
+        auto ave = builder.create<VFLoadOp>(at, maskTy, base, zero);
+        ave->setAttr("functionType", FunctionDistTypeAttr::get(ctx, *dens));
+        replacement = ave.getResult(0);
+      } else {
+        if (!supportedBuffer(base, true)) return fail("vload requires a contiguous UB view");
+        auto vecTy = vectorTypeFor(tensorTy);
+        auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+        replacement = builder.create<VFLoadOp>(at, vecTy, base, zero).getResult(0);
+      }
     } else if (auto load = dyn_cast<tile::VLoadMaskOp>(op)) {
       Value base = op->getOperand(0);
       Value mask = values.lookupOrNull(op->getOperand(1));
@@ -303,16 +345,35 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
           VCVT_PartTypeAttr::get(ctx, VCVT_PartType::PART_EVEN), VCVT_ModeTypeAttr{});
     } else if (dyn_cast<tile::VStoreOp>(op)) {
       Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
-      if (!supportedBuffer(base, false) || !x || !isa<VectorType>(x.getType()) ||
-          cast<MemRefType>(base.getType()).getElementType() !=
-              cast<VectorType>(x.getType()).getElementType())
-        return fail("vstore requires a matching contiguous UB view");
-      auto vecTy = cast<VectorType>(x.getType());
-      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
-      auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
-      auto op = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
-      if (vecTy.getElementType().isBF16() && vecTy.getDimSize(0) == 64)
-        op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
+      if (cast<MemRefType>(base.getType()).getElementType().isInteger(1)) {
+        // tle.vstore on an i1 buffer is a packed-predicate store (pst).
+        if (!isPredicateBuffer(base))
+          return fail("predicate vstore requires a whole rank-one i1 UB buffer");
+        if (!x || !isa<VectorType>(x.getType()) ||
+            !cast<VectorType>(x.getType()).getElementType().isInteger(1))
+          return fail("predicate vstore requires a scope-local predicate tensor");
+        auto vecTy = cast<VectorType>(x.getType());
+        auto dens = predicateDensity(vecTy.getDimSize(0));
+        if (!dens)
+          return fail("predicate vstore requires 64, 128 or 256 lanes");
+        auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+        auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+        auto st = builder.create<VFMaskedStoreOp>(
+            at, StoreDistAttr::get(ctx, StoreDist::NORM_B8), base,
+            ValueRange{zero}, mask, x);
+        st->setAttr("functionType", FunctionDistTypeAttr::get(ctx, *dens));
+      } else {
+        if (!supportedBuffer(base, false) || !x || !isa<VectorType>(x.getType()) ||
+            cast<MemRefType>(base.getType()).getElementType() !=
+                cast<VectorType>(x.getType()).getElementType())
+          return fail("vstore requires a matching contiguous UB view");
+        auto vecTy = cast<VectorType>(x.getType());
+        auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+        auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+        auto st = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
+        if (vecTy.getElementType().isBF16() && vecTy.getDimSize(0) == 64)
+          st->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
+      }
     } else if (dyn_cast<tile::VStoreMaskOp>(op)) {
       Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
       Value mask = values.lookupOrNull(op->getOperand(2));

@@ -241,3 +241,53 @@ def test_simd_interleave_ir():
     ttadapter = compiled.asm.get("ttadapter", "")
     assert "ave.hir.vintlv" in ttadapter
     assert "ave.hir.vdintlv" in ttadapter
+
+
+@triton.jit
+def _simd_predicate_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+    pid = tl.program_id(0)
+    a = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    b = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    p = tle.dsa.alloc((TILE, ), tl.int1, SPACE)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tle.dsa.copy(A + offs, a, [BLOCK])
+    tle.dsa.copy(B + offs, b, [BLOCK])
+    with tle.scope("simd"):
+        for off in tl.range(0, BLOCK, TILE):
+            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
+            bv = tle.vload(tle.dsa.subview(b, (off, ), (TILE, ), (1, )))
+            tle.vstore(p, av > bv)  # pst: packed predicate store
+            m = tle.vload(p)  # pld: packed predicate load
+            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), tl.where(m, av, bv))
+    tle.dsa.copy(z, O + offs, [BLOCK])
+
+
+@pytest.mark.parametrize("tile,expected", [(64, "pb32"), (128, "pb16"), (256, "pb8")])
+def test_simd_predicate_buffer_ir(tile, expected):
+    block, n = 256, 1024
+    torch.manual_seed(0)
+    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    out = torch.empty_like(a)
+    compiled = _simd_predicate_kernel.warmup(a,
+                                             b,
+                                             out,
+                                             BLOCK=block,
+                                             TILE=tile,
+                                             SPACE=SPACE,
+                                             grid=(n // block, ))
+    ttadapter = compiled.asm.get("ttadapter", "")
+    assert "ave.hir.vload" in ttadapter
+    assert "ave.hir.masked_store" in ttadapter
+    assert f"func_dist_type<{expected}>" in ttadapter
+
+
+def test_simd_predicate_buffer_numeric():
+    block, tile, n = 256, 64, 1024
+    torch.manual_seed(0)
+    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    out = torch.empty_like(a)
+    _simd_predicate_kernel[(n // block, )](a, b, out, BLOCK=block, TILE=tile, SPACE=SPACE)
+    torch.testing.assert_close(out, torch.where(a > b, a, b), atol=0, rtol=0)

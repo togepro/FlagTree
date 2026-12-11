@@ -87,8 +87,29 @@ nesting restrictions still match the PR.
   explicit `tile.vintlv` / `tile.vdintlv` ops because the AVE intrinsic is
   two-register-in/two-register-out, unlike `tl.interleave`/`tl.split`.
 
-Packed-bit predicate density (`pld`/`pst`) is not part of this branch yet; the
-masked register access above covers element-level predicates.
+Packed-bit predicates are reached through the same two entry points: an `int1`
+buffer is a predicate register, so `tle.vload(pred_buf)` / `tle.vstore(pred_buf,
+pred)` emit `pld` / `pst` (`ave.hir.vload` and `ave.hir.masked_store` with
+`functionType = #ave.func_dist_type<pb*>`).  There is deliberately no
+`tle.pld`/`tle.pst`.
+
+| buffer | `tle.vload` | `tle.vstore` |
+| --- | --- | --- |
+| `f32/f16/bf16/i8/i16/i32/i64` | `vlds` (`+ vsel` with `mask=`) | `vsts` (`masked_store`) |
+| `int1` | `pld`, 64/128/256 lanes → pb32/pb16/pb8 | `pst`, density from the predicate lanes |
+
+Element type is the dispatch key because `i1` is not a data element in AVE,
+while an `int8` buffer cannot be a predicate key (it is also the 256-lane data
+type).  Consequences:
+
+- the predicate buffer must be a whole rank-one allocation; sub-views are
+  rejected, since `pld`/`pst` address the packed register from its base;
+- `mask=` is meaningless on a predicate buffer and is rejected;
+- `tle.dsa.copy`/DMA stays forbidden on `int1` buffers — those would read one
+  byte per lane, while `pld`/`pst` touch `lanes/8` bytes;
+- `memref<Nxi1>` allocates one byte per lane in LLVM, so the buffer is 8x
+  larger than its packed footprint; `pld`/`pst` only touch the first `N/8`
+  bytes, which keeps the access in bounds.
 
 ## Validation
 
@@ -99,7 +120,9 @@ masked register access above covers element-level predicates.
     `ave.hir.vadd`, `ave.hir.vmul`, and `ave.hir.masked_store`;
   - includes extended arithmetic (sub/div/max/abs/sqrt), scalar immediates,
     integer/bitwise arithmetic, masked load/store, and an IR check for
-    `ave.hir.vintlv` / `ave.hir.vdintlv`.
+    `ave.hir.vintlv` / `ave.hir.vdintlv`;
+  - checks the `int1` predicate round-trip (`pst` then `pld`) numerically and
+    asserts `func_dist_type<pb32/pb16/pb8>` for 64/128/256 lanes.
 - Existing `tle.dsa` bridge/arith/slice tests remain the regression baseline on
   910/950.
 
