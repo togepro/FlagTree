@@ -3,6 +3,8 @@
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
@@ -73,13 +75,37 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       Value base = op->getOperand(0);
       if (!supportedBuffer(base, true)) return fail("vload requires a contiguous 64xf32 UB view");
       replacement = builder.create<VFLoadOp>(at, f32, base, zero).getResult(0);
-    } else if (isa<arith::AddFOp, arith::MulFOp>(op)) {
+    } else if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+                   arith::MaximumFOp, arith::MaxNumFOp, arith::MinimumFOp,
+                   arith::MinNumFOp>(op)) {
       Value lhs = values.lookupOrNull(op->getOperand(0));
       Value rhs = values.lookupOrNull(op->getOperand(1));
       if (!lhs || !rhs || lhs.getType() != f32 || rhs.getType() != f32)
         return fail("expected two scope-local FP32 tiles");
-      if (isa<arith::AddFOp>(op)) replacement = builder.create<VFAddOp>(at, f32, lhs, rhs, active);
-      else replacement = builder.create<VFMulOp>(at, f32, lhs, rhs, active);
+      if (isa<arith::AddFOp>(op)) {
+        replacement = builder.create<VFAddOp>(at, f32, lhs, rhs, active);
+      } else if (isa<arith::SubFOp>(op)) {
+        replacement = builder.create<VFSubOp>(at, f32, lhs, rhs, active);
+      } else if (isa<arith::MulFOp>(op)) {
+        replacement = builder.create<VFMulOp>(at, f32, lhs, rhs, active);
+      } else if (isa<arith::DivFOp>(op)) {
+        replacement = builder.create<VFDivOp>(at, f32, lhs, rhs, active);
+      } else if (isa<arith::MaximumFOp, arith::MaxNumFOp>(op)) {
+        replacement = builder.create<VFMaxOp>(at, f32, lhs, rhs, active);
+      } else {
+        replacement = builder.create<VFMinOp>(at, f32, lhs, rhs, active);
+      }
+    } else if (isa<arith::NegFOp, math::AbsFOp, math::SqrtOp>(op)) {
+      Value x = values.lookupOrNull(op->getOperand(0));
+      if (!x || x.getType() != f32)
+        return fail("expected a scope-local FP32 tile");
+      if (isa<arith::NegFOp>(op)) {
+        replacement = builder.create<VFNegOp>(at, f32, x, active);
+      } else if (isa<math::AbsFOp>(op)) {
+        replacement = builder.create<VFAbsOp>(at, f32, x, active);
+      } else {
+        replacement = builder.create<VFSqrtOp>(at, f32, x, active);
+      }
     } else if (auto trunc = dyn_cast<arith::TruncFOp>(op)) {
       Value x = values.lookupOrNull(trunc.getIn());
       auto ty = dyn_cast<RankedTensorType>(trunc.getType());
