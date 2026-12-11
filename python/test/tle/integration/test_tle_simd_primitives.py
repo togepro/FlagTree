@@ -244,11 +244,12 @@ def test_simd_interleave_ir():
 
 
 @triton.jit
-def _simd_predicate_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+def _simd_predicate_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr,
+                           DT: tl.constexpr):
     pid = tl.program_id(0)
-    a = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
-    b = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
-    z = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    a = tle.dsa.alloc((BLOCK, ), DT, SPACE)
+    b = tle.dsa.alloc((BLOCK, ), DT, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), DT, SPACE)
     p = tle.dsa.alloc((TILE, ), tl.int1, SPACE)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     tle.dsa.copy(A + offs, a, [BLOCK])
@@ -263,12 +264,29 @@ def _simd_predicate_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPA
     tle.dsa.copy(z, O + offs, [BLOCK])
 
 
-@pytest.mark.parametrize("tile,expected", [(64, "pb32"), (128, "pb16"), (256, "pb8")])
-def test_simd_predicate_buffer_ir(tile, expected):
+# The predicate lane count must match the data tile, so the density is selected
+# by the element type: 64 f32 lanes -> pb32, 128 bf16 lanes -> pb16, 256 i8
+# lanes -> pb8.
+_PREDICATE_CASES = [
+    (tl.float32, torch.float32, 64, "pb32"),
+    (tl.bfloat16, torch.bfloat16, 128, "pb16"),
+    (tl.int8, torch.int8, 256, "pb8"),
+]
+
+
+def _predicate_inputs(torch_dtype, n):
+    if torch_dtype is torch.int8:
+        return (torch.randint(-128, 127, (n, ), device=DEVICE, dtype=torch_dtype),
+                torch.randint(-128, 127, (n, ), device=DEVICE, dtype=torch_dtype))
+    return (torch.randn(n, device=DEVICE, dtype=torch_dtype),
+            torch.randn(n, device=DEVICE, dtype=torch_dtype))
+
+
+@pytest.mark.parametrize("dtype,torch_dtype,tile,expected", _PREDICATE_CASES)
+def test_simd_predicate_buffer_ir(dtype, torch_dtype, tile, expected):
     block, n = 256, 1024
     torch.manual_seed(0)
-    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
-    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    a, b = _predicate_inputs(torch_dtype, n)
     out = torch.empty_like(a)
     compiled = _simd_predicate_kernel.warmup(a,
                                              b,
@@ -276,6 +294,7 @@ def test_simd_predicate_buffer_ir(tile, expected):
                                              BLOCK=block,
                                              TILE=tile,
                                              SPACE=SPACE,
+                                             DT=dtype,
                                              grid=(n // block, ))
     ttadapter = compiled.asm.get("ttadapter", "")
     assert "ave.hir.vload" in ttadapter
@@ -283,11 +302,17 @@ def test_simd_predicate_buffer_ir(tile, expected):
     assert f"func_dist_type<{expected}>" in ttadapter
 
 
-def test_simd_predicate_buffer_numeric():
-    block, tile, n = 256, 64, 1024
+@pytest.mark.parametrize("dtype,torch_dtype,tile,expected", _PREDICATE_CASES)
+def test_simd_predicate_buffer_numeric(dtype, torch_dtype, tile, expected):
+    block, n = 256, 1024
     torch.manual_seed(0)
-    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
-    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    a, b = _predicate_inputs(torch_dtype, n)
     out = torch.empty_like(a)
-    _simd_predicate_kernel[(n // block, )](a, b, out, BLOCK=block, TILE=tile, SPACE=SPACE)
+    _simd_predicate_kernel[(n // block, )](a,
+                                          b,
+                                          out,
+                                          BLOCK=block,
+                                          TILE=tile,
+                                          SPACE=SPACE,
+                                          DT=dtype)
     torch.testing.assert_close(out, torch.where(a > b, a, b), atol=0, rtol=0)

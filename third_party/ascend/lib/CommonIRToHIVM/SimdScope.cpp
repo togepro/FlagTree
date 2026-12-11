@@ -76,6 +76,28 @@ static VectorType vectorTypeFor(RankedTensorType ty) {
   return VectorType::get(ty.getShape(), ty.getElementType());
 }
 
+// A tensor operand may be a splat constant hoisted outside the SIMD scope by
+// canonicalization.  Materialize it as an AVE scalar broadcast at the use.
+static Value resolveTile(OpBuilder &builder, IRMapping &values, Value v,
+                         Location loc) {
+  if (Value mapped = values.lookupOrNull(v))
+    return mapped;
+  auto cst = v.getDefiningOp<arith::ConstantOp>();
+  if (!cst)
+    return Value();
+  auto ty = dyn_cast<RankedTensorType>(cst.getType());
+  auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
+  if (!ty || !dense || !dense.isSplat() || !ty.getElementType().isIntOrFloat() ||
+      ty.getElementType().isInteger(1))
+    return Value();
+  auto attr = dyn_cast<TypedAttr>(dense.getSplatValue<Attribute>());
+  if (!attr)
+    return Value();
+  Value scalar = builder.create<arith::ConstantOp>(loc, attr);
+  return builder.create<VFBroadcastScalarOp>(loc, vectorTypeFor(ty), scalar)
+      .getResult();
+}
+
 static Value allTrue(OpBuilder &builder, Location loc, int64_t lanes) {
   auto maskTy = VectorType::get({lanes}, builder.getI1Type());
   return builder
@@ -246,8 +268,8 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
                    arith::AndIOp, arith::OrIOp, arith::XOrIOp,
                    arith::MaxSIOp, arith::MaxUIOp, arith::MinSIOp,
                    arith::MinUIOp>(op)) {
-      Value lhs = values.lookupOrNull(op->getOperand(0));
-      Value rhs = values.lookupOrNull(op->getOperand(1));
+      Value lhs = resolveTile(builder, values, op->getOperand(0), at);
+      Value rhs = resolveTile(builder, values, op->getOperand(1), at);
       if (!lhs || !rhs || lhs.getType() != rhs.getType())
         return fail("expected two same-typed scope-local vector tiles");
       auto vecTy = cast<VectorType>(lhs.getType());
@@ -278,8 +300,8 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
         replacement = builder.create<VMinUIOp>(at, vecTy, lhs, rhs, mask);
       }
     } else if (isa<arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp>(op)) {
-      Value lhs = values.lookupOrNull(op->getOperand(0));
-      Value rhs = values.lookupOrNull(op->getOperand(1));
+      Value lhs = resolveTile(builder, values, op->getOperand(0), at);
+      Value rhs = resolveTile(builder, values, op->getOperand(1), at);
       if (!lhs || !rhs || lhs.getType() != rhs.getType())
         return fail("expected two same-typed scope-local integer tiles");
       auto vecTy = cast<VectorType>(lhs.getType());
@@ -291,7 +313,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       else
         replacement = builder.create<VFShrOp>(at, vecTy, lhs, rhs, mask, signValue);
     } else if (isa<arith::NegFOp, math::AbsFOp, math::SqrtOp>(op)) {
-      Value x = values.lookupOrNull(op->getOperand(0));
+      Value x = resolveTile(builder, values, op->getOperand(0), at);
       if (!x || !isa<VectorType>(x.getType()))
         return fail("expected a scope-local vector tile");
       auto vecTy = cast<VectorType>(x.getType());
@@ -306,8 +328,8 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
         replacement = builder.create<VFSqrtOp>(at, vecTy, x, mask);
       }
     } else if (auto cmpf = dyn_cast<arith::CmpFOp>(op)) {
-      Value lhs = values.lookupOrNull(cmpf.getLhs());
-      Value rhs = values.lookupOrNull(cmpf.getRhs());
+      Value lhs = resolveTile(builder, values, cmpf.getLhs(), at);
+      Value rhs = resolveTile(builder, values, cmpf.getRhs(), at);
       auto cmp = mapCmpFPredicate(cmpf.getPredicate());
       if (!lhs || !rhs || !cmp || lhs.getType() != rhs.getType())
         return fail("expected two same-typed scope-local float tiles");
@@ -317,8 +339,8 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       replacement = builder.create<VFCmpOp>(at, maskTy, CmpTypeAttr::get(ctx, *cmp),
                                             lhs, rhs, mask);
     } else if (auto cmpi = dyn_cast<arith::CmpIOp>(op)) {
-      Value lhs = values.lookupOrNull(cmpi.getLhs());
-      Value rhs = values.lookupOrNull(cmpi.getRhs());
+      Value lhs = resolveTile(builder, values, cmpi.getLhs(), at);
+      Value rhs = resolveTile(builder, values, cmpi.getRhs(), at);
       auto cmp = mapCmpIPredicate(cmpi.getPredicate());
       if (!lhs || !rhs || !cmp || lhs.getType() != rhs.getType())
         return fail("expected two same-typed scope-local integer tiles");
@@ -329,14 +351,14 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
                                             lhs, rhs, mask);
     } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
       Value cond = values.lookupOrNull(sel.getCondition());
-      Value t = values.lookupOrNull(sel.getTrueValue());
-      Value f = values.lookupOrNull(sel.getFalseValue());
+      Value t = resolveTile(builder, values, sel.getTrueValue(), at);
+      Value f = resolveTile(builder, values, sel.getFalseValue(), at);
       if (!cond || !t || !f || t.getType() != f.getType() ||
           !isa<VectorType>(t.getType()))
         return fail("select requires a scope-local predicate and two vector tiles");
       replacement = builder.create<VFSelectOp>(at, t.getType(), cond, t, f);
     } else if (auto trunc = dyn_cast<arith::TruncFOp>(op)) {
-      Value x = values.lookupOrNull(trunc.getIn());
+      Value x = resolveTile(builder, values, trunc.getIn(), at);
       auto ty = dyn_cast<RankedTensorType>(trunc.getType());
       if (!x || !ty || !ty.getElementType().isBF16() || trunc.getRoundingmodeAttr())
         return fail("SIMD narrowing requires default RTNE FP32 to BF16");
@@ -347,7 +369,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
           hivm::RoundModeAttr::get(ctx, hivm::RoundMode::RINT), builder.getBoolAttr(false),
           VCVT_PartTypeAttr::get(ctx, VCVT_PartType::PART_EVEN), VCVT_ModeTypeAttr{});
     } else if (dyn_cast<tile::VStoreOp>(op)) {
-      Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
+      Value base = op->getOperand(0), x = resolveTile(builder, values, op->getOperand(1), at);
       if (cast<MemRefType>(base.getType()).getElementType().isInteger(1)) {
         // tle.vstore on an i1 buffer is a packed-predicate store (pst).
         if (!isPredicateBuffer(base))
@@ -378,7 +400,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
           st->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
       }
     } else if (dyn_cast<tile::VStoreMaskOp>(op)) {
-      Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
+      Value base = op->getOperand(0), x = resolveTile(builder, values, op->getOperand(1), at);
       Value mask = values.lookupOrNull(op->getOperand(2));
       if (!supportedBuffer(base, false) || !x || !mask || !isa<VectorType>(x.getType()) ||
           cast<MemRefType>(base.getType()).getElementType() !=
@@ -390,8 +412,8 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       if (vecTy.getElementType().isBF16() && vecTy.getDimSize(0) == 64)
         op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
     } else if (auto intlv = dyn_cast<tile::VIntlvOp>(op)) {
-      Value lhs = values.lookupOrNull(intlv.getLhs());
-      Value rhs = values.lookupOrNull(intlv.getRhs());
+      Value lhs = resolveTile(builder, values, intlv.getLhs(), at);
+      Value rhs = resolveTile(builder, values, intlv.getRhs(), at);
       if (!lhs || !rhs || lhs.getType() != rhs.getType())
         return fail("vintlv requires two same-typed scope-local tiles");
       auto ty = lhs.getType();
@@ -402,8 +424,8 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       erase.push_back(op);
       return WalkResult::advance();
     } else if (auto dintlv = dyn_cast<tile::VDeIntlvOp>(op)) {
-      Value lhs = values.lookupOrNull(dintlv.getLhs());
-      Value rhs = values.lookupOrNull(dintlv.getRhs());
+      Value lhs = resolveTile(builder, values, dintlv.getLhs(), at);
+      Value rhs = resolveTile(builder, values, dintlv.getRhs(), at);
       if (!lhs || !rhs || lhs.getType() != rhs.getType())
         return fail("vdintlv requires two same-typed scope-local tiles");
       auto ty = lhs.getType();
