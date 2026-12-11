@@ -91,7 +91,7 @@ static Value zeroVector(OpBuilder &builder, Location loc, VectorType vecTy) {
     zero = builder.create<arith::ConstantOp>(loc, IntegerAttr::get(elem, 0));
   else
     zero = builder.create<arith::ConstantOp>(loc, FloatAttr::get(elem, 0.0));
-  return builder.create<VFBroadcastScalarOp>(loc, vecTy, zero).getResult(0);
+  return builder.create<VFBroadcastScalarOp>(loc, vecTy, zero).getResult();
 }
 
 static std::optional<CmpType> mapCmpFPredicate(arith::CmpFPredicate pred) {
@@ -185,11 +185,14 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
       if (!dense || !dense.isSplat())
         return fail("only splat tensor constants are supported");
-      Value scalar = builder.create<arith::ConstantOp>(
-          op->getLoc(), dense.getSplatValue<Attribute>());
+      auto splatAttr = dyn_cast<TypedAttr>(dense.getSplatValue<Attribute>());
+      if (!splatAttr)
+        return fail("splat tensor constant requires a typed attribute");
+      Value scalar =
+          builder.create<arith::ConstantOp>(op->getLoc(), splatAttr);
       auto vecTy = vectorTypeFor(tensorTy);
       auto vec = builder.create<VFBroadcastScalarOp>(op->getLoc(), vecTy, scalar);
-      values.map(op->getResult(0), vec.getResult(0));
+      values.map(op->getResult(0), vec.getResult());
       erase.push_back(op);
       return WalkResult::advance();
     }
@@ -200,7 +203,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       auto tensorTy = cast<RankedTensorType>(splat.getType());
       auto vecTy = vectorTypeFor(tensorTy);
       auto vec = builder.create<VFBroadcastScalarOp>(at, vecTy, splat.getSrc());
-      replacement = vec.getResult(0);
+      replacement = vec.getResult();
     } else if (auto load = dyn_cast<tile::VLoadOp>(op)) {
       Value base = op->getOperand(0);
       auto tensorTy = cast<RankedTensorType>(load.getResult().getType());
