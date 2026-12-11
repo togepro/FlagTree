@@ -107,9 +107,12 @@ type).  Consequences:
 - `mask=` is meaningless on a predicate buffer and is rejected;
 - `tle.dsa.copy`/DMA stays forbidden on `int1` buffers — those would read one
   byte per lane, while `pld`/`pst` touch `lanes/8` bytes;
-- `memref<Nxi1>` allocates one byte per lane in LLVM, so the buffer is 8x
-  larger than its packed footprint; `pld`/`pst` only touch the first `N/8`
-  bytes, which keeps the access in bounds.
+- the Ascend memory planner sizes an `i1` allocation by bits
+  (`constBits = numElements * elementBitWidth`, then bytes = `ceil(bits/8)`),
+  so a 64/128/256-lane predicate reserves 8/16/32 bytes — the same window
+  `pst` writes.  UB buffers are placed on 32-byte boundaries
+  (`kUBAlignSizeInBits = 32 * 8`), which is also the 32-byte window `pld`
+  reads from the base address.
 
 ## Validation
 
