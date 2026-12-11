@@ -311,7 +311,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       auto mask = allTrue(builder, at, vecTy.getDimSize(0));
       auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
       auto op = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
-      if (vecTy.getElementType().isBF16())
+      if (vecTy.getElementType().isBF16() && vecTy.getDimSize(0) == 64)
         op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
     } else if (dyn_cast<tile::VStoreMaskOp>(op)) {
       Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
@@ -323,7 +323,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       auto vecTy = cast<VectorType>(x.getType());
       auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
       auto op = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
-      if (vecTy.getElementType().isBF16())
+      if (vecTy.getElementType().isBF16() && vecTy.getDimSize(0) == 64)
         op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
     } else if (auto intlv = dyn_cast<tile::VIntlvOp>(op)) {
       Value lhs = values.lookupOrNull(intlv.getLhs());
