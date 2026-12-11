@@ -61,22 +61,80 @@ def builtin(fn: T) -> T:
 
 
 @tl.builtin
-def vload(src, _semantic=None, _generator=None):
-    """Read one UB tile as a ranked tensor snapshot inside a SIMD scope."""
+def vload(src, mask=None, _semantic=None, _generator=None):
+    """Read one UB tile as a ranked tensor snapshot inside a SIMD scope.
+
+    An ``int1`` buffer is a packed predicate: the load becomes ``pld`` and the
+    result is one predicate lane per buffer element, so ``mask`` is not
+    accepted.  Any other element type is a data load; with ``mask`` inactive
+    lanes read as zero (the AVE zeroing mode).
+    """
     if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(src, buffer):
         raise ValueError("tle.vload requires a UB buffer inside tle.scope('simd')")
+    if src.dtype == tl.int1:
+        if mask is not None:
+            raise ValueError("a predicate buffer load takes no mask")
+        if int(src.shape[0]) not in (64, 128, 256) or len(src.shape) != 1:
+            raise ValueError("a predicate buffer must have 64, 128 or 256 lanes")
+        ty = tl.block_type(tl.int1, list(src.shape))
+        return tl.tensor(_semantic.builder.create_tile_vload(src.handle), ty)
     ty = tl.block_type(src.dtype, list(src.shape))
-    return tl.tensor(_semantic.builder.create_tile_vload(src.handle), ty)
+    if mask is None:
+        return tl.tensor(_semantic.builder.create_tile_vload(src.handle), ty)
+    if not isinstance(mask, tl.tensor) or mask.dtype != tl.int1 or mask.shape != tuple(src.shape):
+        raise ValueError("tle.vload mask must be an i1 tensor matching the buffer shape")
+    return tl.tensor(_semantic.builder.create_tile_vload_mask(src.handle, mask.handle), ty)
 
 
 @tl.builtin
-def vstore(dst, value, _semantic=None, _generator=None):
-    """Write every logical lane to the destination UB tile in order."""
+def vstore(dst, value, mask=None, _semantic=None, _generator=None):
+    """Write every logical lane to the destination UB tile in order.
+
+    An ``int1`` buffer is a packed predicate: the store becomes ``pst`` and
+    ``value`` must be one predicate lane per buffer element.  For data buffers,
+    ``mask`` writes only the active lanes.
+    """
     if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(dst, buffer):
         raise ValueError("tle.vstore requires a UB buffer inside tle.scope('simd')")
+    if dst.dtype == tl.int1:
+        if mask is not None:
+            raise ValueError("a predicate buffer store takes no mask")
+        if int(dst.shape[0]) not in (64, 128, 256) or len(dst.shape) != 1:
+            raise ValueError("a predicate buffer must have 64, 128 or 256 lanes")
+        if not isinstance(value, tl.tensor) or value.dtype != tl.int1 or value.shape != tuple(dst.shape):
+            raise ValueError("a predicate buffer store needs an i1 tensor of the same lane count")
+        _semantic.builder.create_tile_vstore(dst.handle, value.handle)
+        return
     if not isinstance(value, tl.tensor) or value.type != tl.block_type(dst.dtype, list(dst.shape)):
         raise ValueError("tle.vstore destination shape and dtype must match the tensor")
-    _semantic.builder.create_tile_vstore(dst.handle, value.handle)
+    if mask is None:
+        _semantic.builder.create_tile_vstore(dst.handle, value.handle)
+        return
+    if not isinstance(mask, tl.tensor) or mask.dtype != tl.int1 or mask.shape != tuple(dst.shape):
+        raise ValueError("tle.vstore mask must be an i1 tensor matching the buffer shape")
+    _semantic.builder.create_tile_vstore_mask(dst.handle, value.handle, mask.handle)
+
+
+@tl.builtin
+def vintlv(lhs, rhs, _semantic=None, _generator=None):
+    """Pairwise interleave of two 64-lane tensors (``ave.hir.vintlv``)."""
+    if not getattr(_generator, "_tle_simd_scope", False):
+        raise ValueError("tle.vintlv requires tle.scope('simd')")
+    if not isinstance(lhs, tl.tensor) or not isinstance(rhs, tl.tensor) or lhs.type != rhs.type:
+        raise ValueError("tle.vintlv operands must be same-typed tensors")
+    res0, res1 = _semantic.builder.create_tile_vintlv(lhs.handle, rhs.handle)
+    return tl.tensor(res0, lhs.type), tl.tensor(res1, lhs.type)
+
+
+@tl.builtin
+def vdintlv(lhs, rhs, _semantic=None, _generator=None):
+    """Pairwise deinterleave of two 64-lane tensors (``ave.hir.vdintlv``)."""
+    if not getattr(_generator, "_tle_simd_scope", False):
+        raise ValueError("tle.vdintlv requires tle.scope('simd')")
+    if not isinstance(lhs, tl.tensor) or not isinstance(rhs, tl.tensor) or lhs.type != rhs.type:
+        raise ValueError("tle.vdintlv operands must be same-typed tensors")
+    res0, res1 = _semantic.builder.create_tile_vdintlv(lhs.handle, rhs.handle)
+    return tl.tensor(res0, lhs.type), tl.tensor(res1, lhs.type)
 
 
 def is_builtin(fn) -> bool:

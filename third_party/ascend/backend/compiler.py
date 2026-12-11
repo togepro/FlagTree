@@ -919,8 +919,15 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             # The target memory planner expects marked SIMD scopes outlined.
             opt_bin, opt_env = _get_bishengir_opt_path()
             outlined = os.path.join(tmpdir, "outlined.mlir")
-            subprocess.run([opt_bin, ttadapter_path, "--outline-scope=outline-marked-scopes-only=true",
-                            "-o", outlined], check=True, env=opt_env)
+            cmd = [
+                opt_bin, ttadapter_path, "--outline-scope=outline-marked-scopes-only=true", "-o",
+                outlined
+            ]
+            try:
+                subprocess.run(cmd, env=opt_env, capture_output=True, text=True, check=True)
+            except subprocess.SubprocessError as e:
+                _preserve_failed_ir(e, ttadapter_path)
+                raise
             ttadapter_path = outlined
             if opt.debug:
                 get_dump_manager(metadata["hash"]).put(Path(outlined).read_text(), "kernel.vf.mlir", binary=False)
