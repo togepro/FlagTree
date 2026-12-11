@@ -114,3 +114,130 @@ def test_simd_arith_coverage():
     x = (a - b) * (a + b) / (a * a)
     expected = torch.maximum(x, a.abs()) + b.abs().sqrt()
     torch.testing.assert_close(out, expected, atol=5e-2, rtol=5e-2)
+
+
+@triton.jit
+def _simd_scalar_kernel(X, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+    pid = tl.program_id(0)
+    a = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tle.dsa.copy(X + offs, a, [BLOCK])
+    with tle.scope("simd"):
+        for off in tl.range(0, BLOCK, TILE):
+            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
+            zv = (av + 3.0) * 2.0
+            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), zv)
+    tle.dsa.copy(z, O + offs, [BLOCK])
+
+
+def test_simd_scalar_immediates():
+    block, tile, n = 256, 64, 1024
+    torch.manual_seed(0)
+    x = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    out = torch.empty_like(x)
+    _simd_scalar_kernel[(n // block, )](x, out, BLOCK=block, TILE=tile, SPACE=SPACE)
+    torch.testing.assert_close(out, (x + 3.0) * 2.0, atol=1e-5, rtol=1e-5)
+
+
+@triton.jit
+def _simd_int_kernel(X, Y, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+    pid = tl.program_id(0)
+    a = tle.dsa.alloc((BLOCK, ), tl.int32, SPACE)
+    b = tle.dsa.alloc((BLOCK, ), tl.int32, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), tl.int32, SPACE)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tle.dsa.copy(X + offs, a, [BLOCK])
+    tle.dsa.copy(Y + offs, b, [BLOCK])
+    with tle.scope("simd"):
+        for off in tl.range(0, BLOCK, TILE):
+            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
+            bv = tle.vload(tle.dsa.subview(b, (off, ), (TILE, ), (1, )))
+            x = (av + bv) ^ (av & bv)
+            y = (x << 2) + tl.maximum(av, bv)
+            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), y)
+    tle.dsa.copy(z, O + offs, [BLOCK])
+
+
+def test_simd_integer_bitwise():
+    block, tile, n = 256, 64, 1024
+    torch.manual_seed(0)
+    a = torch.randint(-1000, 1000, (n, ), device=DEVICE, dtype=torch.int32)
+    b = torch.randint(-1000, 1000, (n, ), device=DEVICE, dtype=torch.int32)
+    out = torch.empty_like(a)
+    _simd_int_kernel[(n // block, )](a, b, out, BLOCK=block, TILE=tile, SPACE=SPACE)
+    x = (a + b) ^ (a & b)
+    expected = (x << 2) + torch.maximum(a, b)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@triton.jit
+def _simd_mask_kernel(A, B, C, O0, O1, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+    pid = tl.program_id(0)
+    a = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    b = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    c = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    w = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tle.dsa.copy(A + offs, a, [BLOCK])
+    tle.dsa.copy(B + offs, b, [BLOCK])
+    tle.dsa.copy(C + offs, c, [BLOCK])
+    tle.dsa.copy(a, z, [BLOCK])
+    with tle.scope("simd"):
+        for off in tl.range(0, BLOCK, TILE):
+            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
+            bv = tle.vload(tle.dsa.subview(b, (off, ), (TILE, ), (1, )))
+            mask = av > bv
+            zv = av * bv
+            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), zv, mask)
+            mv = tle.vload(tle.dsa.subview(c, (off, ), (TILE, ), (1, )), mask)
+            wv = mv + av
+            tle.vstore(tle.dsa.subview(w, (off, ), (TILE, ), (1, )), wv)
+    tle.dsa.copy(z, O0 + offs, [BLOCK])
+    tle.dsa.copy(w, O1 + offs, [BLOCK])
+
+
+def test_simd_masked_load_store():
+    block, tile, n = 256, 64, 1024
+    torch.manual_seed(0)
+    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    c = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    out0 = torch.empty_like(a)
+    out1 = torch.empty_like(a)
+    _simd_mask_kernel[(n // block, )](a, b, c, out0, out1, BLOCK=block, TILE=tile, SPACE=SPACE)
+    mask = a > b
+    torch.testing.assert_close(out0, torch.where(mask, a * b, a), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out1, torch.where(mask, c, torch.zeros_like(c)) + a, atol=1e-5, rtol=1e-5)
+
+
+@triton.jit
+def _simd_intlv_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
+    pid = tl.program_id(0)
+    a = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    b = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    z = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tle.dsa.copy(A + offs, a, [BLOCK])
+    tle.dsa.copy(B + offs, b, [BLOCK])
+    with tle.scope("simd"):
+        for off in tl.range(0, BLOCK, TILE):
+            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
+            bv = tle.vload(tle.dsa.subview(b, (off, ), (TILE, ), (1, )))
+            lo, hi = tle.vintlv(av, bv)
+            lo2, hi2 = tle.vdintlv(lo, hi)
+            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), lo2 + hi2)
+    tle.dsa.copy(z, O + offs, [BLOCK])
+
+
+def test_simd_interleave_ir():
+    block, tile, n = 256, 64, 1024
+    torch.manual_seed(0)
+    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
+    out = torch.empty_like(a)
+    compiled = _simd_intlv_kernel.warmup(a, b, out, BLOCK=block, TILE=tile, SPACE=SPACE, grid=(n // block, ))
+    ttadapter = compiled.asm.get("ttadapter", "")
+    assert "ave.hir.vintlv" in ttadapter
+    assert "ave.hir.vdintlv" in ttadapter

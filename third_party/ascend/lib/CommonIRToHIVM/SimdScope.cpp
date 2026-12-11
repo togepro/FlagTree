@@ -9,21 +9,114 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+
+#include <optional>
 
 namespace mlir::triton {
 namespace {
 using namespace mlir::hivmave;
 
+static bool supportedElement(Type ty) {
+  return ty.isF32() || ty.isF16() || ty.isBF16() || ty.isInteger(8) ||
+         ty.isInteger(16) || ty.isInteger(32) || ty.isInteger(64);
+}
+
 static bool supportedBuffer(Value value, bool reading) {
   auto ty = dyn_cast<MemRefType>(value.getType());
-  if (!ty || ty.getRank() != 1 || ty.getDimSize(0) != 64)
+  if (!ty || ty.getRank() != 1 || !ty.hasStaticShape())
     return false;
   auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(ty.getMemorySpace());
   SmallVector<int64_t> strides;
   int64_t offset;
-  return space && space.getAddressSpace() == hivm::AddressSpace::UB &&
-         succeeded(ty.getStridesAndOffset(strides, offset)) && strides[0] == 1 &&
-         (ty.getElementType().isF32() || (!reading && ty.getElementType().isBF16()));
+  if (!space || space.getAddressSpace() != hivm::AddressSpace::UB ||
+      failed(ty.getStridesAndOffset(strides, offset)) || strides[0] != 1)
+    return false;
+  auto elem = ty.getElementType();
+  if (!supportedElement(elem))
+    return false;
+  if (ty.getDimSize(0) * elem.getIntOrFloatBitWidth() > 2048)
+    return false;
+  // Reading is register-wide; writing additionally allows the narrow bf16
+  // packed-store form used by the PR's narrowing path.
+  if (!reading && !(elem.isF32() || elem.isBF16() || elem.isF16() ||
+                    elem.isInteger(8) || elem.isInteger(16) ||
+                    elem.isInteger(32) || elem.isInteger(64)))
+    return false;
+  return true;
+}
+
+static VectorType vectorTypeFor(RankedTensorType ty) {
+  return VectorType::get(ty.getShape(), ty.getElementType());
+}
+
+static Value allTrue(OpBuilder &builder, Location loc, int64_t lanes) {
+  auto maskTy = VectorType::get({lanes}, builder.getI1Type());
+  return builder
+      .create<VFPgeOp>(loc, maskTy, PgePatternAttr::get(builder.getContext(),
+                                                        PgePattern::ALL))
+      .getResult();
+}
+
+static Value zeroVector(OpBuilder &builder, Location loc, VectorType vecTy) {
+  Type elem = vecTy.getElementType();
+  Value zero;
+  if (elem.isIntOrIndex())
+    zero = builder.create<arith::ConstantOp>(loc, IntegerAttr::get(elem, 0));
+  else
+    zero = builder.create<arith::ConstantOp>(loc, FloatAttr::get(elem, 0.0));
+  return builder.create<VFBroadcastScalarOp>(loc, vecTy, zero).getResult(0);
+}
+
+static std::optional<CmpType> mapCmpFPredicate(arith::CmpFPredicate pred) {
+  switch (pred) {
+  case arith::CmpFPredicate::OEQ:
+  case arith::CmpFPredicate::UEQ:
+    return CmpType::EQ;
+  case arith::CmpFPredicate::ONE:
+  case arith::CmpFPredicate::UNE:
+    return CmpType::NE;
+  case arith::CmpFPredicate::OGT:
+  case arith::CmpFPredicate::UGT:
+    return CmpType::GT;
+  case arith::CmpFPredicate::OGE:
+  case arith::CmpFPredicate::UGE:
+    return CmpType::GE;
+  case arith::CmpFPredicate::OLT:
+  case arith::CmpFPredicate::ULT:
+    return CmpType::LT;
+  case arith::CmpFPredicate::OLE:
+  case arith::CmpFPredicate::ULE:
+    return CmpType::LE;
+  default:
+    return std::nullopt;
+  }
+}
+
+static std::optional<CmpType> mapCmpIPredicate(arith::CmpIPredicate pred) {
+  switch (pred) {
+  case arith::CmpIPredicate::eq:
+    return CmpType::EQ;
+  case arith::CmpIPredicate::ne:
+    return CmpType::NE;
+  case arith::CmpIPredicate::sgt:
+    return CmpType::GT;
+  case arith::CmpIPredicate::sge:
+    return CmpType::GE;
+  case arith::CmpIPredicate::slt:
+    return CmpType::LT;
+  case arith::CmpIPredicate::sle:
+    return CmpType::LE;
+  case arith::CmpIPredicate::ugt:
+    return CmpType::UGT;
+  case arith::CmpIPredicate::uge:
+    return CmpType::UGE;
+  case arith::CmpIPredicate::ult:
+    return CmpType::ULT;
+  case arith::CmpIPredicate::ule:
+    return CmpType::ULE;
+  }
+  return std::nullopt;
 }
 
 // Carry the SSA mapping through loops, retaining only scalar/index control
@@ -45,14 +138,6 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
   src.getBody().cloneInto(&vf->getRegion(0), cloned);
   auto &body = vf->getRegion(0).front();
   builder.setInsertionPointToStart(&body);
-  auto f32 = VectorType::get({64}, builder.getF32Type());
-  auto bf16 = VectorType::get({64}, builder.getBF16Type());
-  auto predicate = [&](int64_t width, PgePattern pattern) -> Value {
-    return builder.create<VFPgeOp>(loc, VectorType::get({width}, builder.getI1Type()),
-                                   PgePatternAttr::get(ctx, pattern));
-  };
-  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-  Value active = predicate(64, PgePattern::ALL);
   IRMapping values;
   SmallVector<Operation *> erase;
   auto result = vf->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
@@ -66,63 +151,204 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       return WalkResult::advance();
     }
     if (isa<scf::YieldOp, memref::SubViewOp>(op)) return WalkResult::advance();
-    if (isa<arith::ConstantOp, arith::IndexCastOp, arith::AddIOp, arith::MulIOp>(op) &&
+    if (isa<arith::IndexCastOp, arith::AddIOp, arith::MulIOp>(op) &&
         op->getResult(0).getType().isIntOrIndex()) return WalkResult::advance();
+    if (auto cst = dyn_cast<arith::ConstantOp>(op)) {
+      if (!isa<RankedTensorType>(cst.getType())) return WalkResult::advance();
+      auto tensorTy = cast<RankedTensorType>(cst.getType());
+      auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
+      if (!dense || !dense.isSplat())
+        return fail("only splat tensor constants are supported");
+      Value scalar = builder.create<arith::ConstantOp>(
+          op->getLoc(), dense.getSplatValue<Attribute>());
+      auto vecTy = vectorTypeFor(tensorTy);
+      auto vec = builder.create<VFBroadcastScalarOp>(op->getLoc(), vecTy, scalar);
+      values.map(op->getResult(0), vec.getResult(0));
+      erase.push_back(op);
+      return WalkResult::advance();
+    }
     builder.setInsertionPoint(op);
     auto at = op->getLoc();
     Value replacement;
-    if (auto load = dyn_cast<tile::VLoadOp>(op)) {
+    if (auto splat = dyn_cast<triton::SplatOp>(op)) {
+      auto tensorTy = cast<RankedTensorType>(splat.getType());
+      auto vecTy = vectorTypeFor(tensorTy);
+      auto vec = builder.create<VFBroadcastScalarOp>(at, vecTy, splat.getSrc());
+      replacement = vec.getResult(0);
+    } else if (auto load = dyn_cast<tile::VLoadOp>(op)) {
       Value base = op->getOperand(0);
-      if (!supportedBuffer(base, true)) return fail("vload requires a contiguous 64xf32 UB view");
-      replacement = builder.create<VFLoadOp>(at, f32, base, zero).getResult(0);
+      if (!supportedBuffer(base, true)) return fail("vload requires a contiguous UB view");
+      auto tensorTy = cast<RankedTensorType>(load.getResult().getType());
+      auto vecTy = vectorTypeFor(tensorTy);
+      auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+      replacement = builder.create<VFLoadOp>(at, vecTy, base, zero).getResult(0);
+    } else if (auto load = dyn_cast<tile::VLoadMaskOp>(op)) {
+      Value base = op->getOperand(0);
+      Value mask = values.lookupOrNull(op->getOperand(1));
+      if (!supportedBuffer(base, true)) return fail("vload_mask requires a contiguous UB view");
+      auto tensorTy = cast<RankedTensorType>(load.getResult().getType());
+      auto vecTy = vectorTypeFor(tensorTy);
+      if (!mask || mask.getType() != VectorType::get(tensorTy.getShape(), builder.getI1Type()))
+        return fail("vload_mask requires a scope-local predicate tensor");
+      auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+      Value loaded = builder.create<VFLoadOp>(at, vecTy, base, zero).getResult(0);
+      replacement = builder.create<VFSelectOp>(at, vecTy, mask, loaded,
+                                               zeroVector(builder, at, vecTy));
     } else if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
                    arith::MaximumFOp, arith::MaxNumFOp, arith::MinimumFOp,
-                   arith::MinNumFOp>(op)) {
+                   arith::MinNumFOp, arith::AddIOp, arith::SubIOp,
+                   arith::MulIOp, arith::DivSIOp, arith::DivUIOp,
+                   arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+                   arith::MaxSIOp, arith::MaxUIOp, arith::MinSIOp,
+                   arith::MinUIOp>(op)) {
       Value lhs = values.lookupOrNull(op->getOperand(0));
       Value rhs = values.lookupOrNull(op->getOperand(1));
-      if (!lhs || !rhs || lhs.getType() != f32 || rhs.getType() != f32)
-        return fail("expected two scope-local FP32 tiles");
-      if (isa<arith::AddFOp>(op)) {
-        replacement = builder.create<VFAddOp>(at, f32, lhs, rhs, active);
-      } else if (isa<arith::SubFOp>(op)) {
-        replacement = builder.create<VFSubOp>(at, f32, lhs, rhs, active);
-      } else if (isa<arith::MulFOp>(op)) {
-        replacement = builder.create<VFMulOp>(at, f32, lhs, rhs, active);
-      } else if (isa<arith::DivFOp>(op)) {
-        replacement = builder.create<VFDivOp>(at, f32, lhs, rhs, active);
-      } else if (isa<arith::MaximumFOp, arith::MaxNumFOp>(op)) {
-        replacement = builder.create<VFMaxOp>(at, f32, lhs, rhs, active);
+      if (!lhs || !rhs || lhs.getType() != rhs.getType())
+        return fail("expected two same-typed scope-local vector tiles");
+      auto vecTy = cast<VectorType>(lhs.getType());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+      if (isa<arith::AddFOp, arith::AddIOp>(op)) {
+        replacement = builder.create<VFAddOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::SubFOp, arith::SubIOp>(op)) {
+        replacement = builder.create<VFSubOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::MulFOp, arith::MulIOp>(op)) {
+        replacement = builder.create<VFMulOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::DivFOp, arith::DivSIOp, arith::DivUIOp>(op)) {
+        auto div = builder.create<VFDivOp>(at, vecTy, lhs, rhs, mask);
+        if (isa<arith::DivUIOp>(op)) div.setCast(hivm::TypeFn::cast_unsigned);
+        replacement = div;
+      } else if (isa<arith::AndIOp>(op)) {
+        replacement = builder.create<VFAndOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::OrIOp>(op)) {
+        replacement = builder.create<VFOrOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::XOrIOp>(op)) {
+        replacement = builder.create<VFXorOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::MaximumFOp, arith::MaxNumFOp, arith::MaxSIOp>(op)) {
+        replacement = builder.create<VFMaxOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::MaxUIOp>(op)) {
+        replacement = builder.create<VMaxUIOp>(at, vecTy, lhs, rhs, mask);
+      } else if (isa<arith::MinimumFOp, arith::MinNumFOp, arith::MinSIOp>(op)) {
+        replacement = builder.create<VFMinOp>(at, vecTy, lhs, rhs, mask);
       } else {
-        replacement = builder.create<VFMinOp>(at, f32, lhs, rhs, active);
+        replacement = builder.create<VMinUIOp>(at, vecTy, lhs, rhs, mask);
       }
+    } else if (isa<arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp>(op)) {
+      Value lhs = values.lookupOrNull(op->getOperand(0));
+      Value rhs = values.lookupOrNull(op->getOperand(1));
+      if (!lhs || !rhs || lhs.getType() != rhs.getType())
+        return fail("expected two same-typed scope-local integer tiles");
+      auto vecTy = cast<VectorType>(lhs.getType());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+      bool sign = isa<arith::ShRSIOp>(op);
+      Value signValue = builder.create<arith::ConstantOp>(at, builder.getBoolAttr(sign));
+      if (isa<arith::ShLIOp>(op))
+        replacement = builder.create<VFShlOp>(at, vecTy, lhs, rhs, mask, signValue);
+      else
+        replacement = builder.create<VFShrOp>(at, vecTy, lhs, rhs, mask, signValue);
     } else if (isa<arith::NegFOp, math::AbsFOp, math::SqrtOp>(op)) {
       Value x = values.lookupOrNull(op->getOperand(0));
-      if (!x || x.getType() != f32)
-        return fail("expected a scope-local FP32 tile");
+      if (!x || !isa<VectorType>(x.getType()))
+        return fail("expected a scope-local vector tile");
+      auto vecTy = cast<VectorType>(x.getType());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
       if (isa<arith::NegFOp>(op)) {
-        replacement = builder.create<VFNegOp>(at, f32, x, active);
+        replacement = builder.create<VFNegOp>(at, vecTy, x, mask);
       } else if (isa<math::AbsFOp>(op)) {
-        replacement = builder.create<VFAbsOp>(at, f32, x, active);
+        replacement = builder.create<VFAbsOp>(at, vecTy, x, mask);
       } else {
-        replacement = builder.create<VFSqrtOp>(at, f32, x, active);
+        if (!vecTy.getElementType().isF16() && !vecTy.getElementType().isF32())
+          return fail("sqrt requires an f16/f32 vector");
+        replacement = builder.create<VFSqrtOp>(at, vecTy, x, mask);
       }
+    } else if (auto cmpf = dyn_cast<arith::CmpFOp>(op)) {
+      Value lhs = values.lookupOrNull(cmpf.getLhs());
+      Value rhs = values.lookupOrNull(cmpf.getRhs());
+      auto cmp = mapCmpFPredicate(cmpf.getPredicate());
+      if (!lhs || !rhs || !cmp || lhs.getType() != rhs.getType())
+        return fail("expected two same-typed scope-local float tiles");
+      auto vecTy = cast<VectorType>(lhs.getType());
+      auto maskTy = VectorType::get(vecTy.getShape(), builder.getI1Type());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+      replacement = builder.create<VFCmpOp>(at, maskTy, CmpTypeAttr::get(ctx, *cmp),
+                                            lhs, rhs, mask);
+    } else if (auto cmpi = dyn_cast<arith::CmpIOp>(op)) {
+      Value lhs = values.lookupOrNull(cmpi.getLhs());
+      Value rhs = values.lookupOrNull(cmpi.getRhs());
+      auto cmp = mapCmpIPredicate(cmpi.getPredicate());
+      if (!lhs || !rhs || !cmp || lhs.getType() != rhs.getType())
+        return fail("expected two same-typed scope-local integer tiles");
+      auto vecTy = cast<VectorType>(lhs.getType());
+      auto maskTy = VectorType::get(vecTy.getShape(), builder.getI1Type());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+      replacement = builder.create<VFCmpOp>(at, maskTy, CmpTypeAttr::get(ctx, *cmp),
+                                            lhs, rhs, mask);
+    } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+      Value cond = values.lookupOrNull(sel.getCondition());
+      Value t = values.lookupOrNull(sel.getTrueValue());
+      Value f = values.lookupOrNull(sel.getFalseValue());
+      if (!cond || !t || !f || t.getType() != f.getType() ||
+          !isa<VectorType>(t.getType()))
+        return fail("select requires a scope-local predicate and two vector tiles");
+      replacement = builder.create<VFSelectOp>(at, t.getType(), cond, t, f);
     } else if (auto trunc = dyn_cast<arith::TruncFOp>(op)) {
       Value x = values.lookupOrNull(trunc.getIn());
       auto ty = dyn_cast<RankedTensorType>(trunc.getType());
-      if (!x || x.getType() != f32 || !ty || !ty.getElementType().isBF16() || trunc.getRoundingmodeAttr())
+      if (!x || !ty || !ty.getElementType().isBF16() || trunc.getRoundingmodeAttr())
         return fail("SIMD narrowing requires default RTNE FP32 to BF16");
-      replacement = builder.create<VFTruncFOp>(at, bf16, x, active,
+      auto vecTy = cast<VectorType>(x.getType());
+      auto bf16Ty = VectorType::get(vecTy.getShape(), builder.getBF16Type());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+      replacement = builder.create<VFTruncFOp>(at, bf16Ty, x, mask,
           hivm::RoundModeAttr::get(ctx, hivm::RoundMode::RINT), builder.getBoolAttr(false),
           VCVT_PartTypeAttr::get(ctx, VCVT_PartType::PART_EVEN), VCVT_ModeTypeAttr{});
-    } else if (isa<tile::VStoreOp>(op)) {
+    } else if (dyn_cast<tile::VStoreOp>(op)) {
       Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
-      if (!supportedBuffer(base, false) || !x || cast<MemRefType>(base.getType()).getElementType() !=
-              cast<VectorType>(x.getType()).getElementType()) return fail("vstore requires a matching contiguous UB view");
-      auto store = builder.create<VFMaskedStoreOp>(at, base, zero, active, x);
-      // Narrowed values occupy even halfwords. AVE normalization lowers PK
-      // to PK_B32 using the 64-lane source predicate, writing 128 bytes.
-      if (x.getType() == bf16)
-        store->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
+      if (!supportedBuffer(base, false) || !x || !isa<VectorType>(x.getType()) ||
+          cast<MemRefType>(base.getType()).getElementType() !=
+              cast<VectorType>(x.getType()).getElementType())
+        return fail("vstore requires a matching contiguous UB view");
+      auto vecTy = cast<VectorType>(x.getType());
+      auto mask = allTrue(builder, at, vecTy.getDimSize(0));
+      auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+      auto op = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
+      if (vecTy.getElementType().isBF16())
+        op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
+    } else if (dyn_cast<tile::VStoreMaskOp>(op)) {
+      Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
+      Value mask = values.lookupOrNull(op->getOperand(2));
+      if (!supportedBuffer(base, false) || !x || !mask || !isa<VectorType>(x.getType()) ||
+          cast<MemRefType>(base.getType()).getElementType() !=
+              cast<VectorType>(x.getType()).getElementType())
+        return fail("vstore_mask requires a matching contiguous UB view and predicate");
+      auto vecTy = cast<VectorType>(x.getType());
+      auto zero = builder.create<arith::ConstantIndexOp>(at, 0);
+      auto op = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
+      if (vecTy.getElementType().isBF16())
+        op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
+    } else if (auto intlv = dyn_cast<tile::VIntlvOp>(op)) {
+      Value lhs = values.lookupOrNull(intlv.getLhs());
+      Value rhs = values.lookupOrNull(intlv.getRhs());
+      if (!lhs || !rhs || lhs.getType() != rhs.getType())
+        return fail("vintlv requires two same-typed scope-local tiles");
+      auto ty = lhs.getType();
+      auto ave = builder.create<VFInterleaveOp>(at, ty, ty, lhs, rhs,
+                                                Layout_Change::SPARSE);
+      values.map(intlv.getResult(0), ave.getResult(0));
+      values.map(intlv.getResult(1), ave.getResult(1));
+      erase.push_back(op);
+      return WalkResult::advance();
+    } else if (auto dintlv = dyn_cast<tile::VDeIntlvOp>(op)) {
+      Value lhs = values.lookupOrNull(dintlv.getLhs());
+      Value rhs = values.lookupOrNull(dintlv.getRhs());
+      if (!lhs || !rhs || lhs.getType() != rhs.getType())
+        return fail("vdintlv requires two same-typed scope-local tiles");
+      auto ty = lhs.getType();
+      auto ave = builder.create<VFDeInterleaveOp>(at, ty, ty, lhs, rhs,
+                                                  Layout_Change::SPARSE);
+      values.map(dintlv.getResult(0), ave.getResult(0));
+      values.map(dintlv.getResult(1), ave.getResult(1));
+      erase.push_back(op);
+      return WalkResult::advance();
     } else if (isa<tile::SimdYieldOp>(op)) {
       builder.create<scope::ReturnOp>(at, ValueRange{});
     } else {

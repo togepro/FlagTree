@@ -51,20 +51,44 @@ branch extends the whitelist with:
 
 | Triton/arith op | AVE op |
 | --- | --- |
-| `arith.addf` | `ave.hir.vadd` |
-| `arith.subf` | `ave.hir.vsub` |
-| `arith.mulf` | `ave.hir.vmul` |
-| `arith.divf` | `ave.hir.vdiv` |
-| `arith.maximumf` / `maxnumf` | `ave.hir.vmax` |
-| `arith.minimumf` / `minnumf` | `ave.hir.vmin` |
+| `arith.addf` / `addi` | `ave.hir.vadd` |
+| `arith.subf` / `subi` | `ave.hir.vsub` |
+| `arith.mulf` / `muli` | `ave.hir.vmul` |
+| `arith.divf` / `divsi` / `divui` | `ave.hir.vdiv` |
+| `arith.maximumf` / `maxnumf` / `maxsi` | `ave.hir.vmax` |
+| `arith.maxui` | unsigned `vmax` |
+| `arith.minimumf` / `minnumf` / `minsi` | `ave.hir.vmin` |
+| `arith.minui` | unsigned `vmin` |
+| `arith.andi` / `ori` / `xori` | `ave.hir.vand` / `vor` / `vxor` |
+| `arith.shli` / `shrsi` / `shrui` | `ave.hir.vshl` / `vshr` |
 | `arith.negf` | `ave.hir.vneg` |
 | `math.absf` | `ave.hir.vabs` |
 | `math.sqrt` | `ave.hir.vsqrt` |
+| `arith.cmpf` / `cmpi` | `ave.hir.vcmp` |
+| `arith.select` | `ave.hir.vsel` |
 
-Still restricted to 64-lane FP32 tiles (plus the BF16 store path) and no
-loop-carried values, matching the PR’s conservative contract.  Scalar-immediate
-forms (a splat such as `x + 3.0`) are not yet in the whitelist; use a tensor
-operand for now.
+Scalar-immediate forms such as `x + 3.0`, `x * 2.0`, `x & 0xFF`, or `x << 2`
+are handled by recognising the scalar `tt.splat` and materialising an AVE
+scalar broadcast; the ordinary vector-vector pattern then applies.
+
+The element type and lane count are derived from the UB buffer/tensor: f32/i32
+use 64 lanes, f16/bf16/i16 use 128, i8 uses 256, and i64 uses 32, with the
+2048-bit register limit enforced by the verifier.  The loop-carried-value and
+nesting restrictions still match the PR.
+
+## Masked and interleaved register access
+
+- `tle.vload(buf, mask)` / `tle.vstore(buf, value, mask)` accept a rank-1
+  static `i1` tensor.  Masked loads select the loaded vector against zero
+  (`vsel`); masked stores use the AVE masked store.  The predicate can be
+  produced inside the scope by `arith.cmpf` / `arith.cmpi`.
+- `tle.vintlv(a, b)` / `tle.vdintlv(a, b)` return two tensors and lower to
+  `ave.hir.vintlv` / `ave.hir.vdintlv` with `Layout_Change::SPARSE`.  These are
+  explicit `tile.vintlv` / `tile.vdintlv` ops because the AVE intrinsic is
+  two-register-in/two-register-out, unlike `tl.interleave`/`tl.split`.
+
+Packed-bit predicate density (`pld`/`pst`) is not part of this branch yet; the
+masked register access above covers element-level predicates.
 
 ## Validation
 
@@ -73,7 +97,9 @@ operand for now.
   - checks the tensor chain numerically;
   - checks that the `ttadapter` stage contains `ave.hir.vload`,
     `ave.hir.vadd`, `ave.hir.vmul`, and `ave.hir.masked_store`;
-  - includes an extended-arithmetic case for sub/div/max/abs/sqrt.
+  - includes extended arithmetic (sub/div/max/abs/sqrt), scalar immediates,
+    integer/bitwise arithmetic, masked load/store, and an IR check for
+    `ave.hir.vintlv` / `ave.hir.vdintlv`.
 - Existing `tle.dsa` bridge/arith/slice tests remain the regression baseline on
   910/950.
 

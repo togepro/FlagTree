@@ -1,6 +1,8 @@
 TLE_SUPPORTED_PRIMITIVES = [
     "vload",
     "vstore",
+    "vintlv",
+    "vdintlv",
     # TLE-Lite
     "load",
     "extract_tile",

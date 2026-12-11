@@ -137,6 +137,8 @@ TLE_PRIMITIVES = frozenset({
     # TLE-Lite (tileir): simd
     "vload",
     "vstore",
+    "vintlv",
+    "vdintlv",
     "vcvt",
 })
 
