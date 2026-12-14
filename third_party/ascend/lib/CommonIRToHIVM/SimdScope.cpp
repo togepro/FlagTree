@@ -22,6 +22,7 @@
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -56,7 +57,10 @@ static bool isRegisterElementwise(Operation *op) {
              arith::OrIOp, arith::XOrIOp, arith::ExtFOp, arith::TruncFOp,
              arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
              arith::FPToSIOp, arith::FPToUIOp, arith::UIToFPOp, arith::SelectOp,
-             arith::CmpFOp, arith::CmpIOp>(op);
+             arith::CmpFOp, arith::CmpIOp>(op) ||
+         // Exactly the math ops ArithToHIVMAVE turns into a register op.
+         isa<math::SqrtOp, math::RsqrtOp, math::ExpOp, math::LogOp, math::AbsFOp,
+             math::AbsIOp, math::RoundOp, math::FmaOp>(op);
 }
 
 /// Follow subviews/casts back to the buffer a register access really touches, so
@@ -114,7 +118,7 @@ static void markVectorFunction(scope::ScopeOp vf) {
 /// barrier: the vector pipe does not order UB traffic for us. `ave-process-membar`
 /// only lowers barriers, it does not discover them, and a TLE user has no
 /// vocabulary for VST_VLD, so the pass inserts it.
-static void insertStoreLoadBarriers(Block &block) {
+static void insertStoreLoadBarriers(Block &block, OpBuilder &builder) {
   struct Access {
     Operation *op;
     Value root;
@@ -127,7 +131,6 @@ static void insertStoreLoadBarriers(Block &block) {
     else if (auto read = dyn_cast<vector::TransferReadOp>(op))
       accesses.push_back({&op, getRootBuffer(read.getBase()), false});
   }
-  OpBuilder builder(&block, block.begin());
   for (size_t index = 0; index < accesses.size(); ++index) {
     const Access &access = accesses[index];
     if (access.isWrite)
@@ -162,20 +165,94 @@ static Value materializeRegisterConstant(OpBuilder &builder, Location loc,
       loc, regType, DenseElementsAttr::get(regType, values));
 }
 
-/// Rewrite the region in place: tensor ops become vector ops, the two boundary
-/// ops become transfer ops.
-static LogicalResult lowerBody(scope::ScopeOp vf) {
-  Block &block = vf.getRegion().front();
-  IRMapping registers; // logical tensor -> register vector
-  SmallVector<Operation *> original;
-  for (Operation &op : block)
-    original.push_back(&op);
+/// Rewrite a sequence of tensor ops into register ops, in order.
+///
+/// `insertBeforeEachOp` is for the entry block, where the originals stay in place
+/// and are erased by the caller; a rebuilt loop body appends instead.
+static LogicalResult rewriteSequence(OpBuilder &builder,
+                                     ArrayRef<Operation *> ops,
+                                     IRMapping &registers,
+                                     bool insertBeforeEachOp);
 
-  OpBuilder builder(&block, block.begin());
-  for (Operation *op : original) {
-    if (isa<scope::ReturnOp>(op))
+/// Rewrite an `scf.for` whose `iter_args` may be registers.
+///
+/// The loop is rebuilt rather than mutated: the iter_arg and result types change,
+/// so the region has to be re-created. The body is rewritten by the same sequence
+/// logic, one level down, with loop-local names bound in a copy of the map so
+/// that live-ins stay visible and loop-locals do not leak out.
+static LogicalResult lowerFor(OpBuilder &builder, scf::ForOp forOp,
+                              IRMapping &registers) {
+  SmallVector<Value> inits;
+  for (Value init : forOp.getInitArgs()) {
+    if (isa<RankedTensorType>(init.getType())) {
+      Value mapped = registers.lookupOrNull(init);
+      if (!mapped)
+        return forOp.emitOpError()
+               << "loop-carried tensor is not register-resident; bring it in "
+                  "with tle.vload";
+      inits.push_back(mapped);
+    } else {
+      inits.push_back(init);
+    }
+  }
+
+  bool ok = true;
+  auto newFor = builder.create<scf::ForOp>(
+      forOp.getLoc(), forOp.getLowerBound(), forOp.getUpperBound(),
+      forOp.getStep(), inits,
+      [&](OpBuilder &bodyBuilder, Location, Value inductionVar,
+          ValueRange iterArgs) {
+        IRMapping inner = registers;
+        inner.map(forOp.getInductionVar(), inductionVar);
+        for (auto [oldArg, newArg] :
+             llvm::zip(forOp.getRegionIterArgs(), iterArgs))
+          inner.map(oldArg, newArg);
+
+        SmallVector<Operation *> bodyOps;
+        for (Operation &bodyOp : forOp.getBody()->without_terminator())
+          bodyOps.push_back(&bodyOp);
+        bodyBuilder.setInsertionPointToEnd(bodyBuilder.getBlock());
+        if (failed(rewriteSequence(bodyBuilder, bodyOps, inner,
+                                   /*insertBeforeEachOp=*/false))) {
+          ok = false;
+          return;
+        }
+        insertStoreLoadBarriers(*bodyBuilder.getBlock(), bodyBuilder);
+        bodyBuilder.setInsertionPointToEnd(bodyBuilder.getBlock());
+
+        auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+        SmallVector<Value> yields;
+        for (Value operand : yield.getResults()) {
+          if (!isa<RankedTensorType>(operand.getType())) {
+            yields.push_back(operand);
+            continue;
+          }
+          Value mapped = inner.lookupOrNull(operand);
+          if (!mapped) {
+            yield.emitOpError("yields a tensor that is not register-resident");
+            ok = false;
+            return;
+          }
+          yields.push_back(mapped);
+        }
+        bodyBuilder.create<scf::YieldOp>(yield.getLoc(), yields);
+      });
+  if (!ok)
+    return failure();
+  for (auto [from, to] : llvm::zip(forOp.getResults(), newFor.getResults()))
+    registers.map(from, to);
+  return success();
+}
+
+static LogicalResult rewriteSequence(OpBuilder &builder,
+                                     ArrayRef<Operation *> ops,
+                                     IRMapping &registers,
+                                     bool insertBeforeEachOp) {
+  for (Operation *op : ops) {
+    if (isa<scope::ReturnOp, scf::YieldOp>(op))
       continue;
-    builder.setInsertionPoint(op);
+    if (insertBeforeEachOp)
+      builder.setInsertionPoint(op);
     Location loc = op->getLoc();
 
     // Ops that carry no tensor value are left alone: address arithmetic, views
@@ -192,6 +269,12 @@ static LogicalResult lowerBody(scope::ScopeOp vf) {
                              "no tensor and is not address arithmetic");
     }
 
+    if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      if (failed(lowerFor(builder, forOp, registers)))
+        return failure();
+      continue;
+    }
+
     if (auto load = dyn_cast<tile::VLoadOp>(op)) {
       // The buffer operand is already a memref here (TileAllocToMemRef ran
       // earlier), so the ODS accessor, which casts to BufType, must not be used.
@@ -203,8 +286,8 @@ static LogicalResult lowerBody(scope::ScopeOp vf) {
         return op->emitOpError("expects a ranked tensor result");
       VectorType regType = toRegisterType(tensor);
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-      Value padding =
-          builder.create<arith::ConstantOp>(loc, builder.getZeroAttr(tensor.getElementType()));
+      Value padding = builder.create<arith::ConstantOp>(
+          loc, builder.getZeroAttr(tensor.getElementType()));
       static const bool kInBounds[] = {true};
       auto read = builder.create<vector::TransferReadOp>(
           loc, regType, tile, ValueRange{zero}, padding,
@@ -283,12 +366,28 @@ static LogicalResult lowerBody(scope::ScopeOp vf) {
     for (auto [from, to] : llvm::zip(op->getResults(), clone->getResults()))
       registers.map(from, to);
   }
+  return success();
+}
+
+/// Rewrite the region in place: tensor ops become vector ops, the two boundary
+/// ops become transfer ops.
+static LogicalResult lowerBody(scope::ScopeOp vf) {
+  Block &block = vf.getRegion().front();
+  IRMapping registers; // logical tensor -> register vector
+  SmallVector<Operation *> original;
+  for (Operation &op : block)
+    original.push_back(&op);
+
+  OpBuilder builder(&block, block.begin());
+  if (failed(rewriteSequence(builder, original, registers,
+                             /*insertBeforeEachOp=*/true)))
+    return failure();
 
   for (Operation *op : llvm::reverse(original))
     if (!isa<scope::ReturnOp>(op))
       op->erase();
 
-  insertStoreLoadBarriers(block);
+  insertStoreLoadBarriers(block, builder);
   return success();
 }
 

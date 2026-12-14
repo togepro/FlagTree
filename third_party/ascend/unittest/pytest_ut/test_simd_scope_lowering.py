@@ -91,11 +91,30 @@ def kernel_scalar_literal(X, O):
 
 
 @triton.jit
+def kernel_math(X):
+    """The math ops ArithToHIVMAVE has a register lowering for."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        tle.vstore(x, tl.sqrt(tle.vload(x)))
+
+
+@triton.jit
+def kernel_loop_accumulate(X, N):
+    """A loop-carried register: the accumulator stays in the register file."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        for _ in range(N):
+            acc = acc + tle.vload(x)
+        tle.vstore(x, acc)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     with tle.scope.simd():
-        tle.vstore(x, tl.sqrt(tle.vload(x)))
+        tle.vstore(x, tl.sin(tle.vload(x)))
 
 
 # ============== Tests ==============
@@ -140,6 +159,25 @@ def test_lowering_materializes_hoisted_constants():
     assert "vector<64xf32>" in mlir
     # The constant is rebuilt as a register value inside the region.
     assert "dense<2.000000e+00> : vector<64xf32>" in mlir
+
+
+def test_lowering_math_ops():
+    """math.* with an AVE lowering stays elementwise on the register."""
+    mlir = compile_and_lower(kernel_math, {"X": "*fp32"})
+    assert "math.sqrt" in mlir
+    assert "vector<64xf32>" in mlir
+    assert "tensor<64xf32>" not in mlir
+
+
+def test_lowering_loop_carried_register():
+    """A loop-carried accumulator becomes an scf.for with vector iter_args."""
+    mlir = compile_and_lower(kernel_loop_accumulate, {"X": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "iter_args" in mlir
+    # The carried value is a register, not a tensor.
+    assert "vector<64xf32>" in mlir
+    assert "tensor<64xf32>" not in mlir
+    assert "vector.transfer_read" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():
