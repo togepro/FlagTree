@@ -7,10 +7,12 @@ import pytest
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import triton.experimental.tle as tle
 from triton.compiler.compiler import ASTSource
 from triton.compiler.code_generator import ast_to_ttir
 from triton.compiler.errors import CompilationError
 from triton._C.libtriton import ir
+from triton._C.libtriton import tle as tle_ir
 from triton._C.libtriton.ascend import ir as ascend_ir
 
 
@@ -28,12 +30,20 @@ class Options:
 
 
 def compile_kernel(kernel, signature, constants):
-    """Helper to compile a kernel to MLIR."""
+    """Helper to compile a kernel to MLIR.
+
+    Loads the tile/TLE dialects too, so kernels that allocate UB buffers and use
+    ``tle.vload``/``tle.vstore`` compile. The module is verified, which is what
+    exercises the ``tile.vload``/``tile.vstore`` verifiers.
+    """
     src = ASTSource(kernel, signature, constants)
     context = ir.context()
     ir.load_dialects(context)
+    tle_ir.load_dialects(context)
+    tle_ir.load_tile_dialects(context)
     ascend_ir.load_dialects(context)
     module = ast_to_ttir(kernel, src, context, Options(), {}, {})
+    assert module.verify(), "generated TTIR is not legal"
     return str(module)
 
 
@@ -170,6 +180,16 @@ def kernel_scope_simd_rebind(x_ptr, n, BLOCK: tl.constexpr):
     tl.store(x_ptr + tl.arange(0, BLOCK), x, mask=tl.arange(0, BLOCK) < n)
 
 
+@triton.jit
+def kernel_scope_simd_vload(X, O, N: tl.constexpr):
+    """The M1 shape: tile.vload -> tensor ops -> tile.vstore inside one scope.scope."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v * 2.0)
+
+
 # ============== Pytest tests ==============
 
 
@@ -269,6 +289,22 @@ def test_scope_simd_is_the_same_op():
     assert "SIMD" in mlir
     # SIMD implies the vector core.
     assert "VECTOR" in mlir.upper()
+
+
+def test_scope_simd_vload_vstore():
+    """tile.vload/vstore cross the UB/register boundary inside the SIMD scope."""
+    mlir = compile_kernel(kernel_scope_simd_vload, {"X": "*fp32", "O": "*fp32"}, {"N": 64})
+    assert "scope.scope" in mlir
+    assert "tile.simd_scope" not in mlir
+    assert "tile.vload" in mlir
+    assert "tile.vstore" in mlir
+    # The value is a logical tensor between the two boundary ops, so the
+    # elementwise work stays ordinary tensor IR.
+    assert "tensor<64xf32>" in mlir
+    assert "arith.mulf" in mlir
+    # SIMD implies the vector core and the SIMD vector-function mode.
+    assert "hivm.vf_mode" in mlir
+    assert "SIMD" in mlir
 
 
 def test_scope_simd_tensor_escape_rejected():
