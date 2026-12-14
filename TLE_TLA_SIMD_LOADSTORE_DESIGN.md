@@ -521,44 +521,56 @@ for the regbase (950) target runs `buildLowerAVEPipelines` unconditionally
 (`regbase/PassPipeline.cpp:368`), so `vector.*` ops inside the outlined scope are converted by
 the normal driver pipeline — no new flag, no pipeline change.
 
-### 4.2 ODS
+### 4.2 ODS (M1, implemented in flir)
+
+The M1 shape is deliberately smaller than the full API: no `index`, no `mask`, no typed dist
+enum. Those land in M2 together with their lowering, so the dialect never carries an operand
+that no pass consumes. `dist` is a **string hint**, not an enum, so flir does not mirror a
+target enum it cannot own.
 
 ```tablegen
 // flir: include/mlir-ext/Dialect/CommonIR/IR/CommonIROps.td
-def CommonIR_VLoadOp : CommonIR_Op<"vload", [AttrSizedOperandSegments]> {
-  let summary = "UB -> vector register load inside a SIMD scope";
+def CommonIR_VLoadOp : CommonIR_Op<"vload", [MemoryEffects<[MemRead]>]> {
   let arguments = (ins
       Arg<CommonIR_BufType, "source", [MemRead]>:$src,
-      Optional<RankedTensorOf<[I32, I16]>>:$index,   // gather
-      Optional<RankedTensorOf<[I1]>>:$mask,         // load+select
-      OptionalAttr<CommonIR_LoadDist>:$dist,        // P6 hint
-      OptionalAttr<TypedAttr>:$other);              // padding, default 0
+      OptionalAttr<StrAttr>:$dist);
   let results = (outs AnyRankedTensor:$result);
-  let hasVerifier = 1;
-  let assemblyFormat = "$src (`[` $index `]`)? (`mask` $mask^)? attr-dict `:` type($src) `->` type($result)";
+  let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
 }
 
-def CommonIR_VStoreOp : CommonIR_Op<"vstore", [AttrSizedOperandSegments]> {
+def CommonIR_VStoreOp : CommonIR_Op<"vstore", [MemoryEffects<[MemWrite]>]> {
   let arguments = (ins
       Arg<CommonIR_BufType, "destination", [MemWrite]>:$dst,
       AnyRankedTensor:$value,
-      Optional<RankedTensorOf<[I32, I16]>>:$index,
-      Optional<RankedTensorOf<[I1]>>:$mask,
-      OptionalAttr<CommonIR_StoreDist>:$dist,
-      OptionalAttr<I64Attr>:$stride);              // explicit vsstb stride
-  let hasVerifier = 1;
+      OptionalAttr<StrAttr>:$dist);
+  let assemblyFormat = "$dst `,` $value attr-dict `:` type($dst) `,` type($value)";
 }
 ```
 
+The verifiers (in `CommonIROps.cpp`) implement the rules that are decidable from types alone:
+
+* buffer is in `UB`;
+* the tensor is static and matches the tile's shape and element type — **any rank**, so the
+  strided `[8, block]` store for `vsstb` is expressible;
+* `numel × element-bits ≤ 2048` (rule V3), with a diagnostic that names the loop;
+* `dist`, if present, is a known name (the lowering owns the semantics).
+
+Not in flir's verifier, on purpose: **the enclosing SIMD scope** (flir must not depend on the
+`scope` dialect — the Ascend pass checks it), and **alignment** (it depends on the subview
+offset, which the buffer type does not carry — the pass checks it, rule V4).
+
+Still to come in M2: `index` (gather/scatter) and `mask` (masked store). Both are additive
+operands; adding them now would mean carrying operands the M1 lowering cannot consume.
+
 Notes:
-* Keep `!tile.buf` unchanged; add `i1` to the allowed element types and document the packed
-  semantics (§2.5). Add `i1` to `CommonIR_BufType`'s verifier only (no type change).
-* `stride` is redundant with a strided `tile.subview`, but keeping it makes the vsstb intent
-  unambiguous and matches TLA one-to-one for benchmarking. The verifier accepts either:
-  `stride` attr, or a 2-D strided subview whose innermost extent is one 32B block.
+* `!tile.buf` is unchanged; `i1` element types are accepted so predicate tiles can be
+  expressed, but nothing emits them yet (§2.5).
+* `stride` is not an operand: it is the row stride of a strided `tile.subview`, which the
+  lowering already turns into `vsstb` (or `vscatter` for a general stride). Adding a separate
+  attribute would give two ways to say the same thing.
 * Memory effects: `MemRead`/`MemWrite` on a `UB` buffer only. **Do not** mark them `Pure` —
-  the existing `CommonIR_Op` default (no traits) plus explicit effects is what lets
-  `RecursiveMemoryEffects` on `scope.scope` do CSE/DCE correctly across the boundary.
+  the explicit effects are what lets `RecursiveMemoryEffects` on `scope.scope` do CSE/DCE
+  correctly across the boundary.
 
 ### 4.3 Stage 4 — `TileSimdLegalize`
 
@@ -776,6 +788,12 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
 | **M3** | cost model (§3) for the non-dominant choices; spill model deferred | benchmark parity with TLA on the 4 `tla_ut/vector/*` kernels |
 | **M4** | i64, `elem=` reinterpret, US/DS/SPLT/BDINTLV (probe first) | optional |
 
+Acceptance split (R18): this host builds but cannot run kernels, so an M1 step is "done" when
+the IR assertions hold — for `add_mul_bf16`, exactly the six AVE ops of §4.8 and nothing else
+left in the region; for the rejections, the diagnostics of §4.7; plus "no `linalg`/`llvm.`
+dialect survives inside the outlined VF". Numerics are a later gate on real hardware, so tests
+must be written so the IR half runs here and the numeric half is skipped, not failed.
+
 ### 5.2 Risks
 
 1. **Load side has no strided/gather path** (the store side does). A permuted
@@ -845,6 +863,7 @@ anything marked **deferred** is explicitly out of scope until noted.
 | R15 | `simd-zsm`'s `SimdScope.cpp` | Deleted once the new path lands; the commit stays as the M0 reference. **M1** |
 | R16 | `DINTLV` pattern owner | flir emits `ave.hir.vload <DINTLV_*>` (2 results) directly in M1; upstream pattern later. **M1** |
 | R17 | Verification bar vs TLA | Bit-exact on the four `tla_ut/vector/*` kernels. **M1** |
+| R18 | M1 acceptance on a build-only host | Development happens against **IR-shape assertions** — op counts and `dist` selection for `add_mul_bf16` (§4.8), the verifier rejections of §2.3, and "no `llvm.` / no `linalg` leakage" in the outlined VF. Numeric comparison against TLA is deferred until a 950DT is available; nothing in M1 depends on running. **M1** |
 
 Consequences of R9 that the implementation must respect:
 
@@ -960,3 +979,37 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 12. `tle.vstore(slot, v, dist="ONEPT_*")` is the one place where a `dist` is semantically
     necessary rather than a hint, because Triton cannot slice lane 0 out of a tensor. It
     lowers to a full-register `transfer_write` + `pge<VL1>`, which already yields `ONEPT_B*`.
+
+---
+
+## Appendix D — build notes (verified on a build-only x86_64 host)
+
+No 950DT is required to *build*; it is required to *run*. The recipe that works:
+
+* `nix develop --impure <flagtree-build-f6>` — the `flake.nix` from the `flake` branch, with the
+  LLVM input pinned to `f6ded0be` (the tarball already in the store). `--impure` is required
+  because that variant references the store path directly.
+* `MAX_JOBS=4 python -m pip install -e . --no-build-isolation -v`
+* `AscendNPU-IR` must exist at `third_party/ascend/AscendNPU-IR`; the branch pins
+  `f76cedc6`. It is *not* vendored in the tree, and `setup.py` will otherwise fetch it.
+* flagtree sets `BISHENGIR_BUILD_STANDALONE_IR_ONLY=ON` (`cmake/FlagTreeOptions.cmake:118`),
+  so AscendNPU-IR builds only its IR dialects — the list in its `CMakeLists.txt` omits `BMU`,
+  `AscendDPX` and `HIVMRegbaseIntrins`.
+
+**Upstream bug at the pinned commit:** `bishengir/InitAllDialects.h` guards `AscendDPX` and
+`HIVMRegbaseIntrins` behind `#if !BISHENGIR_BUILD_STANDALONE_IR_ONLY` but leaves **BMU**
+unguarded, so `triton-opt` / `triton-mlir-opt` (the only consumers of that header) fail with
+`BMUDialect.h.inc file not found`. Two-line fix, worth sending upstream:
+
+```cpp
+// move into the !STANDALONE block:
+#include "bishengir/Dialect/BMU/IR/BMU.h"
+// and into the guarded registry.insert<...>:
+mlir::bmu::BMUDialect,
+```
+
+(The `tle-simd-base` attempt — adding `BMU` to `STANDALONE_IR_BUILD_DIALECT` — was reverted in
+`d3ad18708`; guarding the header is the correct direction, since the opt tools link only the
+standalone dialect libraries.)
+
+---

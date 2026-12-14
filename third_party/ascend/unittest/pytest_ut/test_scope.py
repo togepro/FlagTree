@@ -9,6 +9,7 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton.compiler.compiler import ASTSource
 from triton.compiler.code_generator import ast_to_ttir
+from triton.compiler.errors import CompilationError
 from triton._C.libtriton import ir
 from triton._C.libtriton.ascend import ir as ascend_ir
 
@@ -254,7 +255,7 @@ def test_scope_attribute_spelling_extra_attr():
 
 def test_scope_attribute_spelling_conflict_rejected():
     """`scope.cube(core_mode="vector")` is contradictory and must not compile."""
-    with pytest.raises(ValueError, match="conflicting scope modes"):
+    with pytest.raises(CompilationError, match="conflicting scope modes"):
         compile_kernel(kernel_scope_attr_conflict, {"x_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
                        {"BLOCK": 256})
 
@@ -272,7 +273,7 @@ def test_scope_simd_is_the_same_op():
 
 def test_scope_simd_tensor_escape_rejected():
     """A SIMD scope may not rebind an outer name."""
-    with pytest.raises(ValueError, match="would rebind an outer name"):
+    with pytest.raises(CompilationError, match="would rebind an outer name"):
         compile_kernel(kernel_scope_simd_rebind, {"x_ptr": "*fp32", "n": "i32"}, {"BLOCK": 256})
 
 
