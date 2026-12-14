@@ -43,8 +43,17 @@ static bool isSimdScope(scope::ScopeOp op) {
 }
 
 /// The register type for a logical tile: one flat vector, lanes in tile order.
+/// Arithmetic happens on this flat form, whatever the tile's rank.
 static VectorType toRegisterType(RankedTensorType tensor) {
   return VectorType::get({tensor.getNumElements()}, tensor.getElementType());
+}
+
+/// A vector with the tile's own shape, for the transfer ops. They require the
+/// vector rank to be no greater than the memref's, and the strided-store
+/// detection keys on the shape, so the boundary keeps the tile's rank and
+/// shape-casts to the flat register form for the arithmetic.
+static VectorType toTileVectorType(MemRefType memref) {
+  return VectorType::get(memref.getShape(), memref.getElementType());
 }
 
 /// Ops that are elementwise in the register and lower through
@@ -82,22 +91,31 @@ static Value getRootBuffer(Value memref) {
   return current;
 }
 
-/// A tile the register boundary can read or write: a static, rank-one UB view.
-static LogicalResult checkTile(Operation *op, Value tile) {
+/// A tile the register boundary can read or write: a static UB view whose extent
+/// fits one register. Any rank is allowed; a rank-2 tile is what makes a
+/// block-strided store (`vsstb`) expressible downstream.
+static FailureOr<MemRefType> getTileType(Operation *op, Value tile) {
   auto memref = dyn_cast<MemRefType>(tile.getType());
-  if (!memref)
-    return op->emitOpError("expects a memref tile; the buffer was not materialised");
-  if (memref.getRank() != 1 || !memref.hasStaticShape())
-    return op->emitOpError("expects a static rank-one tile (M1); rank>1 tiles "
-                           "arrive with the strided-store work");
+  if (!memref) {
+    op->emitOpError("expects a memref tile; the buffer was not materialised");
+    return failure();
+  }
+  if (!memref.hasStaticShape()) {
+    op->emitOpError("expects a static tile");
+    return failure();
+  }
   auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(memref.getMemorySpace());
-  if (!space || space.getAddressSpace() != hivm::AddressSpace::UB)
-    return op->emitOpError("expects a UB tile");
-  int64_t bits = memref.getDimSize(0) * memref.getElementTypeBitWidth();
-  if (bits > kVectorRegisterBits)
-    return op->emitOpError() << "tile is " << bits << " bits, but one SIMD "
-                             << "register holds " << kVectorRegisterBits;
-  return success();
+  if (!space || space.getAddressSpace() != hivm::AddressSpace::UB) {
+    op->emitOpError("expects a UB tile");
+    return failure();
+  }
+  int64_t bits = memref.getNumElements() * memref.getElementTypeBitWidth();
+  if (bits > kVectorRegisterBits) {
+    op->emitOpError() << "tile is " << bits << " bits, but one SIMD register "
+                      << "holds " << kVectorRegisterBits;
+    return failure();
+  }
+  return memref;
 }
 
 /// Mark the scope for outlining as a SIMD vector function.
@@ -248,6 +266,9 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
                                      ArrayRef<Operation *> ops,
                                      IRMapping &registers,
                                      bool insertBeforeEachOp) {
+  // Only the ops we actually replaced are erased. Address arithmetic and views
+  // that a rewritten op still consumes must survive.
+  SmallVector<Operation *> replaced;
   for (Operation *op : ops) {
     if (isa<scope::ReturnOp, scf::YieldOp>(op))
       continue;
@@ -272,6 +293,7 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
     if (auto forOp = dyn_cast<scf::ForOp>(op)) {
       if (failed(lowerFor(builder, forOp, registers)))
         return failure();
+      replaced.push_back(op);
       continue;
     }
 
@@ -279,42 +301,60 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       // The buffer operand is already a memref here (TileAllocToMemRef ran
       // earlier), so the ODS accessor, which casts to BufType, must not be used.
       Value tile = op->getOperand(0);
-      if (failed(checkTile(op, tile)))
+      auto memref = getTileType(op, tile);
+      if (failed(memref))
         return failure();
       auto tensor = dyn_cast<RankedTensorType>(load.getResult().getType());
       if (!tensor)
         return op->emitOpError("expects a ranked tensor result");
+      if (memref->getRank() != tensor.getRank())
+        return op->emitOpError()
+               << "tile rank " << memref->getRank()
+               << " does not match the tensor rank " << tensor.getRank()
+               << "; a rank-reduced subview needs a permutation map, which is "
+                  "not supported yet";
       VectorType regType = toRegisterType(tensor);
+      VectorType tileVecType = toTileVectorType(*memref);
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
       Value padding = builder.create<arith::ConstantOp>(
           loc, builder.getZeroAttr(tensor.getElementType()));
-      static const bool kInBounds[] = {true};
+      SmallVector<Value> indices(memref->getRank(), zero);
+      SmallVector<bool> inBounds(tileVecType.getRank(), true);
       auto read = builder.create<vector::TransferReadOp>(
-          loc, regType, tile, ValueRange{zero}, padding,
-          ArrayRef<bool>(kInBounds, 1));
+          loc, tileVecType, tile, indices, padding, ArrayRef<bool>(inBounds));
       // The hint is carried for dumps; honouring it needs an AVE-side rewrite
       // because the vector dialect has no distribution attribute.
       if (auto dist = load.getDistAttr())
         read->setAttr("tile.dist", dist);
-      registers.map(load.getResult(), read.getResult());
+      Value registerValue = read.getResult();
+      if (tileVecType != regType)
+        registerValue = builder.create<vector::ShapeCastOp>(loc, regType, registerValue);
+      registers.map(load.getResult(), registerValue);
+      replaced.push_back(op);
       continue;
     }
 
     if (auto store = dyn_cast<tile::VStoreOp>(op)) {
       // See VLoadOp: the destination is a memref by now, not a BufType.
       Value tile = op->getOperand(0);
-      if (failed(checkTile(op, tile)))
+      auto memref = getTileType(op, tile);
+      if (failed(memref))
         return failure();
       Value value = registers.lookupOrNull(store.getValue());
       if (!value)
         return op->emitOpError("stores a value that is not register-resident; "
                                "bring it in with tle.vload");
+      VectorType tileVecType = toTileVectorType(*memref);
+      if (value.getType() != tileVecType)
+        value = builder.create<vector::ShapeCastOp>(loc, tileVecType, value);
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-      static const bool kInBounds[] = {true};
+      SmallVector<Value> indices(memref->getRank(), zero);
+      SmallVector<bool> inBounds(tileVecType.getRank(), true);
       auto write = builder.create<vector::TransferWriteOp>(
-          loc, value, tile, ValueRange{zero}, ArrayRef<bool>(kInBounds, 1));
+          loc, value, tile, indices, ArrayRef<bool>(inBounds));
       if (auto dist = store.getDistAttr())
         write->setAttr("tile.dist", dist);
+      replaced.push_back(op);
       continue;
     }
 
@@ -326,6 +366,7 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       if (!materialized)
         return op->emitOpError("expects a dense tensor constant");
       registers.map(constant.getResult(), materialized);
+      replaced.push_back(op);
       continue;
     }
 
@@ -365,7 +406,14 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
     builder.insert(clone);
     for (auto [from, to] : llvm::zip(op->getResults(), clone->getResults()))
       registers.map(from, to);
+    replaced.push_back(op);
   }
+
+  // A rebuilt loop body is owned by the old loop op, which the caller erases
+  // together with everything in it, so only the entry block erases here.
+  if (insertBeforeEachOp)
+    for (Operation *op : llvm::reverse(replaced))
+      op->erase();
   return success();
 }
 
@@ -382,10 +430,6 @@ static LogicalResult lowerBody(scope::ScopeOp vf) {
   if (failed(rewriteSequence(builder, original, registers,
                              /*insertBeforeEachOp=*/true)))
     return failure();
-
-  for (Operation *op : llvm::reverse(original))
-    if (!isa<scope::ReturnOp>(op))
-      op->erase();
 
   insertStoreLoadBarriers(block, builder);
   return success();

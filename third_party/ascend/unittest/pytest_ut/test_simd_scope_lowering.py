@@ -33,6 +33,8 @@ class Options:
     sanitize_overflow = True
     compile_on_910_95 = True
     compile_mode = "simd"
+    # Queried when a kernel uses a float8 type (tl.float8e5 et al).
+    supported_fp8_dtypes = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
 
 
 def compile_and_lower(kernel, signature):
@@ -110,6 +112,36 @@ def kernel_loop_accumulate(X, N):
 
 
 @triton.jit
+def kernel_strided_store(X):
+    """A rank-2 tile whose rows are not contiguous: the vsstb case.
+
+    The destination is a [8, 32] slice of an [16, 64] buffer, so its row pitch is
+    the parent's 64 elements while only 32 are written per row. That is exactly
+    what `isTransferWriteSuitForStoreWithStride` keys on: first dim <= 8, last
+    dim one 32-byte block, leading stride not contiguous.
+
+    Note the subview's `strides` are memref-subview multipliers, not element
+    strides: the pitch comes from the parent buffer, so the slice is taken with
+    stride 1.
+    """
+    src = tle.dsa.alloc((8, 32), tl.float8e5, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((16, 64), tl.float8e5, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(src)
+        out = tle.dsa.subview(dst, (0, 8), (8, 32), (1, 1))
+        tle.vstore(out, v)
+
+
+@triton.jit
+def kernel_rank2_elementwise(X):
+    """Rank-2 tiles keep their shape at the boundary and flatten for arithmetic."""
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(x, v + v)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -178,6 +210,31 @@ def test_lowering_loop_carried_register():
     assert "vector<64xf32>" in mlir
     assert "tensor<64xf32>" not in mlir
     assert "vector.transfer_read" in mlir
+
+
+def test_lowering_rank2_elementwise():
+    """A rank-2 tile is shape-cast to the flat register for the arithmetic."""
+    mlir = compile_and_lower(kernel_rank2_elementwise, {"X": "*fp32"})
+    # The boundary keeps the tile's rank, the arithmetic is flat.
+    assert "vector.transfer_read" in mlir
+    assert "vector<8x8xf32>" in mlir
+    assert "vector<64xf32>" in mlir
+    assert "vector.shape_cast" in mlir
+    assert "arith.addf" in mlir
+    assert "tensor<" not in mlir
+
+
+def test_lowering_strided_store():
+    """The strided store keeps the memref strides the vsstb gate needs."""
+    mlir = compile_and_lower(kernel_strided_store, {"X": "*fp8e5"})
+    assert mlir.count("vector.transfer_write") == 1
+    # Row stride 64 over a [8, 32] slice: not contiguous, 8 rows, one block wide.
+    assert "strided<[64, 1]" in mlir
+    # A copy with no arithmetic keeps the tile's rank: the flat form only
+    # appears when something has to happen between the boundary ops, and the
+    # shape-cast pair folds away otherwise.
+    assert "vector<8x32xf8E5M2>" in mlir
+    assert "tile.vstore" not in mlir
 
 
 def test_lowering_rejects_unsupported_ops():
