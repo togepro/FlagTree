@@ -28,6 +28,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton {
 namespace {
@@ -347,11 +348,30 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       VectorType tileVecType = toTileVectorType(*memref);
       if (value.getType() != tileVecType)
         value = builder.create<vector::ShapeCastOp>(loc, tileVecType, value);
+      // An optional mask writes the active lanes only: this is where a tail is
+      // stored. It is a real operand of the transfer, not a select, so the
+      // inactive lanes leave the buffer untouched.
+      Value mask;
+      if (Value logical = store.getMask()) {
+        mask = registers.lookupOrNull(logical);
+        if (!mask)
+          return op->emitOpError("masked store needs a register-resident mask");
+        if (mask.getType() != tileVecType.clone(builder.getI1Type()))
+          mask = builder.create<vector::ShapeCastOp>(
+              loc, VectorType::get(tileVecType.getShape(), builder.getI1Type()), mask);
+      }
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
       SmallVector<Value> indices(memref->getRank(), zero);
       SmallVector<bool> inBounds(tileVecType.getRank(), true);
-      auto write = builder.create<vector::TransferWriteOp>(
-          loc, value, tile, indices, ArrayRef<bool>(inBounds));
+      vector::TransferWriteOp write =
+          mask ? builder.create<vector::TransferWriteOp>(
+                     loc, value, tile, indices,
+                     AffineMapAttr::get(AffineMap::getMinorIdentityMap(
+                         memref->getRank(), tileVecType.getRank(),
+                         builder.getContext())),
+                     mask, builder.getBoolArrayAttr(inBounds))
+               : builder.create<vector::TransferWriteOp>(
+                     loc, value, tile, indices, ArrayRef<bool>(inBounds));
       if (auto dist = store.getDistAttr())
         write->setAttr("tile.dist", dist);
       replaced.push_back(op);
@@ -366,6 +386,44 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       if (!materialized)
         return op->emitOpError("expects a dense tensor constant");
       registers.map(constant.getResult(), materialized);
+      replaced.push_back(op);
+      continue;
+    }
+
+    // A lane-index vector. The identity form is what the AVE pipeline folds
+    // into the hardware index generator (vci); a non-zero start is one splat add.
+    if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
+      auto tensor = dyn_cast<RankedTensorType>(range.getType());
+      if (!tensor)
+        return op->emitOpError("expects a ranked tensor result");
+      VectorType regType = toRegisterType(tensor);
+      SmallVector<Attribute> values;
+      int64_t count = range.getEnd() - range.getStart();
+      if (count != regType.getNumElements())
+        return op->emitOpError("expects a lane count matching the range extent");
+      for (int64_t i = 0; i < count; ++i)
+        values.push_back(builder.getI32IntegerAttr(i));
+      Value indexVector = builder.create<arith::ConstantOp>(
+          loc, regType, DenseElementsAttr::get(regType, values));
+      if (range.getStart() != 0) {
+        Value start = builder.create<arith::ConstantOp>(
+            loc, builder.getI32IntegerAttr(range.getStart()));
+        Value splat = builder.create<vector::BroadcastOp>(loc, regType, start);
+        indexVector = builder.create<arith::AddIOp>(loc, regType, indexVector, splat);
+      }
+      registers.map(range.getResult(), indexVector);
+      replaced.push_back(op);
+      continue;
+    }
+
+    // A scalar parameter broadcast over the lanes.
+    if (auto splat = dyn_cast<triton::SplatOp>(op)) {
+      auto tensor = dyn_cast<RankedTensorType>(splat.getType());
+      if (!tensor)
+        return op->emitOpError("expects a ranked tensor result");
+      Value broadcast = builder.create<vector::BroadcastOp>(
+          loc, toRegisterType(tensor), splat.getSrc());
+      registers.map(splat.getResult(), broadcast);
       replaced.push_back(op);
       continue;
     }

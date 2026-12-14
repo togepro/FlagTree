@@ -142,6 +142,15 @@ def kernel_rank2_elementwise(X):
 
 
 @triton.jit
+def kernel_masked_store(X, N):
+    """A tail is stored by masking the store, not the load."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(x, v, mask=tl.arange(0, 64) < N)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -235,6 +244,23 @@ def test_lowering_strided_store():
     # shape-cast pair folds away otherwise.
     assert "vector<8x32xf8E5M2>" in mlir
     assert "tile.vstore" not in mlir
+
+
+def test_lowering_masked_store():
+    """The mask becomes a real transfer_write operand."""
+    mlir = compile_and_lower(kernel_masked_store, {"X": "*fp32", "N": "i32"})
+    write = [line for line in mlir.splitlines() if "vector.transfer_write" in line]
+    assert len(write) == 1
+    # The mask is an operand of the transfer ("tile[indices], mask"), so inactive
+    # lanes are not written; its type is the comparison's predicate vector.
+    # (The transfer's own verifier checks that the mask is an i1 vector of the
+    # right lane count, and compile_and_lower asserts the module verifies.)
+    assert "], %" in write[0]
+    assert "arith.cmpi " in mlir
+    # The lane index is a constant vector and the bound is a broadcast scalar.
+    assert "dense<[0, 1, 2" in mlir
+    assert "vector.broadcast" in mlir
+    assert "arith.cmpi" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

@@ -106,12 +106,16 @@ def vload(src, dist=None, _semantic=None, _generator=None):
 
 
 @tl.builtin
-def vstore(dst, value, dist=None, _semantic=None, _generator=None):
+def vstore(dst, value, dist=None, mask=None, _semantic=None, _generator=None):
     """Write a vector register into a UB tile inside ``tle.scope.simd()``.
 
     The value must already have the tile's dtype: TLE never converts on store, so
-    a narrowing store is written as ``tle.vstore(dst, x.to(tl.bfloat16))``. A
-    tail is written by masking the store (M2) or by storing a smaller subview.
+    a narrowing store is written as ``tle.vstore(dst, x.to(tl.bfloat16))``.
+
+    ``mask`` writes only the active lanes and is how a tail is stored: one
+    predicate lane per value lane, so an inactive lane leaves the buffer
+    untouched. Masking the store rather than the load is deliberate -- the
+    backend does not zero inactive lanes for a rank-1 masked read.
     """
     if not getattr(_generator, "_tle_simd_scope", False):
         raise ValueError("tle.vstore requires tle.scope.simd()")
@@ -122,7 +126,17 @@ def vstore(dst, value, dist=None, _semantic=None, _generator=None):
     if value.type != expected:
         raise ValueError(f"tle.vstore value type {value.type} does not match the tile "
                          f"{expected}; convert explicitly")
-    _semantic.builder.create_tile_vstore(dst.handle, value.handle, _unwrap_if_constexpr(dist))
+    mask = _unwrap_if_constexpr(mask)
+    if mask is not None:
+        if not isinstance(mask, tl.tensor):
+            raise TypeError(f"tle.vstore mask must be a tensor, got {type(mask).__name__}")
+        wanted = tl.block_type(tl.int1, list(dst.shape))
+        if mask.type != wanted:
+            raise ValueError(f"tle.vstore mask type {mask.type} does not match the tile "
+                             f"lanes {wanted}")
+    _semantic.builder.create_tile_vstore(dst.handle, value.handle,
+                                         None if mask is None else mask.handle,
+                                         _unwrap_if_constexpr(dist))
 
 
 def is_builtin(fn) -> bool:
