@@ -205,6 +205,16 @@ def kernel_gather(X, N):
 
 
 @triton.jit
+def kernel_dist_hint(X):
+    """A dist hint forces the distribution, so the AVE ops are built directly."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, dist="NORM")
+        tle.vstore(o, v, dist="NORM_B32")
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -360,6 +370,16 @@ def test_lowering_gather():
     # The passthrough must be a zero splat: the AVE gather lowering rejects a
     # select, so a non-zero passthrough would need an explicit vsel.
     assert "dense<0.000000e+00> : vector<64xf32>" in mlir
+
+
+def test_lowering_dist_hint_forces_ave_op():
+    """A hint bypasses the classifier and fixes the AVE pattern."""
+    mlir = compile_and_lower(kernel_dist_hint, {"X": "*fp32"})
+    assert "ave.hir.vload <NORM>" in mlir
+    assert "ave.hir.masked_store <NORM_B32>" in mlir
+    # The hint path builds the AVE ops directly, not transfer ops.
+    assert mlir.count("vector.transfer_read") == 0
+    assert mlir.count("vector.transfer_write") == 0
 
 
 def test_lowering_rejects_unsupported_ops():

@@ -430,13 +430,23 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       Value padding = builder.create<arith::ConstantOp>(
           loc, builder.getZeroAttr(tensor.getElementType()));
       SmallVector<Value> indices(memref->getRank(), zero);
+      // A `dist` hint is a request to force the hardware distribution, and the
+      // vector dialect has nowhere to put one, so the hint path builds the AVE op
+      // directly and bypasses the classifier. Without a hint the transfer op is
+      // emitted and the AVE pipeline's layout solver picks the distribution.
+      if (auto dist = load.getDistAttr()) {
+        auto read = builder.create<VFLoadOp>(loc, regType, tile, zero);
+        auto pattern = symbolizeLoadDist(dist.getValue());
+        if (!pattern)
+          return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
+        read.setPattern(*pattern);
+        registers.map(load.getResult(), read.getResult(0));
+        replaced.push_back(op);
+        continue;
+      }
       SmallVector<bool> inBounds(tileVecType.getRank(), true);
       auto read = builder.create<vector::TransferReadOp>(
           loc, tileVecType, tile, indices, padding, ArrayRef<bool>(inBounds));
-      // The hint is carried for dumps; honouring it needs an AVE-side rewrite
-      // because the vector dialect has no distribution attribute.
-      if (auto dist = load.getDistAttr())
-        read->setAttr("tile.dist", dist);
       Value registerValue = read.getResult();
       if (tileVecType != regType)
         registerValue = builder.create<vector::ShapeCastOp>(loc, regType, registerValue);
@@ -462,9 +472,14 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         value = logical;
       }
       VectorType tileVecType = toTileVectorType(*memref);
+      // The flat register form: what the AVE ops take, and what the masked store
+      // path shape-casts away from.
+      Value flatValue = value;
       if (!isa<VectorType>(value.getType())) {
         // A scalar into a one-element tile: the ONEPT store, and how a reduced
         // value is written back.
+        flatValue = builder.create<vector::BroadcastOp>(
+            loc, VectorType::get({1}, memref->getElementType()), value);
         value = builder.create<vector::BroadcastOp>(loc, tileVecType, value);
       } else if (value.getType() != tileVecType) {
         value = builder.create<vector::ShapeCastOp>(loc, tileVecType, value);
@@ -484,6 +499,25 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
       SmallVector<Value> indices(memref->getRank(), zero);
       SmallVector<bool> inBounds(tileVecType.getRank(), true);
+      // A `dist` hint forces the hardware distribution, so the AVE op is built
+      // directly (the vector dialect has nowhere to put one) with the flat
+      // register value, which is what the AVE ops take.
+      if (auto dist = store.getDistAttr()) {
+        auto pattern = symbolizeStoreDist(dist.getValue());
+        if (!pattern)
+          return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
+        int64_t laneCount = cast<VectorType>(flatValue.getType()).getNumElements();
+        Value predicate = mask;
+        if (!predicate)
+          predicate = builder.create<VFPgeOp>(
+              loc, VectorType::get({laneCount}, builder.getI1Type()),
+              PgePatternAttr::get(builder.getContext(), PgePattern::ALL));
+        auto masked =
+            builder.create<VFMaskedStoreOp>(loc, tile, ValueRange{zero}, predicate, flatValue);
+        masked.setPattern(*pattern);
+        replaced.push_back(op);
+        continue;
+      }
       vector::TransferWriteOp write =
           mask ? builder.create<vector::TransferWriteOp>(
                      loc, value, tile, indices,
