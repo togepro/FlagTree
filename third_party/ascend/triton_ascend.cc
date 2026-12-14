@@ -31,6 +31,8 @@
 
 #include "ascend/include/CommonIRToHIVM/Passes.h"
 #include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -66,9 +68,14 @@ namespace py = pybind11;
 using namespace mlir;
 
 void init_triton_ascend_passes_ttir(py::module &&m) {
-  m.def("has_tile_simd_scope", [](ModuleOp mod) {
-    return mod.walk([](triton::tile::SimdScopeOp op) {
-      return WalkResult::interrupt();
+  m.def("has_simd_scope", [](ModuleOp mod) {
+    // A SIMD scope is a plain scope.scope marked (tcore_type=VECTOR,
+    // vf_mode=SIMD); see tle.scope.simd() in the frontend.
+    return mod.walk([](scope::ScopeOp op) {
+      auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
+      if (mode && mode.getValue() == hivm::VFMode::SIMD)
+        return WalkResult::interrupt();
+      return WalkResult::advance();
     }).wasInterrupted();
   });
   m.def("add_lane_vectorize", [](mlir::PassManager &pm) {

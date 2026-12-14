@@ -466,12 +466,9 @@ void init_tle_dsa_ir(py::module &&m) {
                                                         memSpace);
            })
 
-      .def("create_tile_simd_scope", [](TritonOpBuilder &self) -> OpState {
-        return self.create<mlir::triton::tile::SimdScopeOp>();
-      })
-      .def("create_tile_simd_yield", [](TritonOpBuilder &self) {
-        self.create<mlir::triton::tile::SimdYieldOp>();
-      })
+      // A SIMD region is a plain `scope.scope` marked (tcore_type=VECTOR,
+      // vf_mode=SIMD), built by the generic `create_scope_op` path in the code
+      // generator; there is no dedicated scope op to construct here.
       // The ODS result constraint (AnyRankedTensor) makes getResult() return
       // TypedValue<RankedTensorType>, which has no pybind caster; the return
       // type annotation converts it to Value at the boundary.

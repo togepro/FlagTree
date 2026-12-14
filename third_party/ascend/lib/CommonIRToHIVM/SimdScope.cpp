@@ -1,6 +1,13 @@
 // Lower an explicit tile SIMD region before tensor bufferization. Logical
 // tensors live in the frontend; only the target region contains AVE vectors.
+//
+// The region is a plain `scope.scope` marked (tcore_type=VECTOR,
+// vf_mode=SIMD) by the frontend (`with tle.scope.simd():`), not a dedicated op:
+// one scope op, one attribute pair, one code path shared with cube/vector
+// scopes. This pass finds it by that pair, marks it for outlining as a vector
+// function, and rewrites the whitelisted tensor chain in place.
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -11,6 +18,12 @@
 namespace mlir::triton {
 namespace {
 using namespace mlir::hivmave;
+
+/// True when `op` is a scope.scope carrying the frontend's SIMD marker.
+static bool isSimdScope(scope::ScopeOp op) {
+  auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
+  return mode && mode.getValue() == hivm::VFMode::SIMD;
+}
 
 static bool supportedBuffer(Value value, bool reading) {
   auto ty = dyn_cast<MemRefType>(value.getType());
@@ -24,25 +37,27 @@ static bool supportedBuffer(Value value, bool reading) {
          (ty.getElementType().isF32() || (!reading && ty.getElementType().isBF16()));
 }
 
-// Carry the SSA mapping through loops, retaining only scalar/index control
-// flow and UB views. No live-outs, implicit scalarization or memory fallback.
-static LogicalResult lowerScope(tile::SimdScopeOp src) {
-  OpBuilder builder(src);
-  auto loc = src.getLoc();
-  auto *ctx = src.getContext();
-  auto vf = builder.create<scope::ScopeOp>(loc, TypeRange{});
-  vf->setAttr("outline", builder.getUnitAttr());
-  vf->setAttr("no_inline", builder.getUnitAttr());
-  vf->setAttr("vector_mode", builder.getStringAttr("vec"));
-  vf->setAttr("hivm.vector_function", builder.getUnitAttr());
-  vf->setAttr("hivm.func_core_type", hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
-  vf->setAttr("hivm.tcore_type", hivm::TCoreTypeAttr::get(ctx, hivm::TCoreType::VECTOR));
-  vf->setAttr("hivm.vf_mode", hivm::VFModeAttr::get(ctx, hivm::VFMode::SIMD));
-  // Work on a clone so diagnostics never leave a half-converted source region.
-  IRMapping cloned;
-  src.getBody().cloneInto(&vf->getRegion(0), cloned);
-  auto &body = vf->getRegion(0).front();
-  builder.setInsertionPointToStart(&body);
+/// Mark the scope for outlining as a SIMD vector function and rewrite its body.
+static LogicalResult lowerScope(scope::ScopeOp vf) {
+  auto loc = vf.getLoc();
+  auto *ctx = vf.getContext();
+  // SIMD values are registers: a tensor cannot escape, so the op must not have
+  // results (the frontend already rejects this; keep it as a hard invariant).
+  if (vf.getNumResults() != 0)
+    return vf.emitError("a SIMD scope cannot yield values; "
+                        "write them out with tle.vstore");
+  vf->setAttr("outline", UnitAttr::get(ctx));
+  vf->setAttr("no_inline", UnitAttr::get(ctx));
+  vf->setAttr("vector_mode", StringAttr::get(ctx, "vec"));
+  vf->setAttr("hivm.vector_function", UnitAttr::get(ctx));
+  vf->setAttr("hivm.func_core_type",
+              hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
+  vf->setAttr("hivm.tcore_type",
+              hivm::TCoreTypeAttr::get(ctx, hivm::TCoreType::VECTOR));
+  vf->setAttr("hivm.vf_mode",
+              hivm::VFModeAttr::get(ctx, hivm::VFMode::SIMD));
+
+  OpBuilder builder = OpBuilder::atBlockBegin(&vf.getRegion().front());
   auto f32 = VectorType::get({64}, builder.getF32Type());
   auto bf16 = VectorType::get({64}, builder.getBF16Type());
   auto predicate = [&](int64_t width, PgePattern pattern) -> Value {
@@ -63,7 +78,7 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       if (loop.getNumResults()) return fail("SIMD loop-carried values are unsupported");
       return WalkResult::advance();
     }
-    if (isa<scf::YieldOp, memref::SubViewOp>(op)) return WalkResult::advance();
+    if (isa<scope::ReturnOp, memref::SubViewOp>(op)) return WalkResult::advance();
     if (isa<arith::ConstantOp, arith::IndexCastOp, arith::AddIOp, arith::MulIOp>(op) &&
         op->getResult(0).getType().isIntOrIndex()) return WalkResult::advance();
     builder.setInsertionPoint(op);
@@ -97,8 +112,6 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       // to PK_B32 using the 64-lane source predicate, writing 128 bytes.
       if (x.getType() == bf16)
         store->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
-    } else if (isa<tile::SimdYieldOp>(op)) {
-      builder.create<scope::ReturnOp>(at, ValueRange{});
     } else {
       return fail("unsupported operation in SIMD scope on Ascend 950");
     }
@@ -106,16 +119,17 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
     erase.push_back(op);
     return WalkResult::advance();
   });
-  if (result.wasInterrupted()) { vf.erase(); return failure(); }
+  if (result.wasInterrupted()) return failure();
   for (Operation *op : llvm::reverse(erase)) op->erase();
-  src.erase();
   return success();
 }
 } // namespace
 
 LogicalResult lowerTileSimdScopes(ModuleOp module) {
-  SmallVector<tile::SimdScopeOp> scopes;
-  module.walk([&](tile::SimdScopeOp scope) { scopes.push_back(scope); });
+  SmallVector<scope::ScopeOp> scopes;
+  module.walk([&](scope::ScopeOp scope) {
+    if (isSimdScope(scope)) scopes.push_back(scope);
+  });
   for (auto scope : scopes) if (failed(lowerScope(scope))) return failure();
   return success();
 }

@@ -209,7 +209,9 @@ true by construction, which is what makes the cost model tractable later.
 * the result of `tle.vload` is **vreg-resident**;
 * the result of any op all of whose operands are vreg-resident is vreg-resident;
 * a tensor live-in must be *explicitly* brought in with `tle.vload` (no implicit UB→vreg);
-* a tensor cannot leave the scope except through `tle.vstore`.
+* **no value leaves the scope**: the region has no results, so results are written out with
+  `tle.vstore`, and rebinding an outer name is rejected (the outer value would silently
+  vanish). Buffers may be captured freely — they are handles, not values.
 This is exactly what makes the region lowerable and what `simd-zsm`'s `SimdScope.cpp`
 enforces in its whitelist. Make it a verifier rule instead of an accident.
 
@@ -227,7 +229,7 @@ it forces the lowering. Nothing else in the surface API changes.
 
 ```python
 # Inside `with tle.scope.simd():` only.
-#   tle.scope.simd()  -> tile.simd_scope  ->  scope.scope {tcore_type=VECTOR, vf_mode=SIMD}
+#   tle.scope.simd()  -> scope.scope {tcore_type=VECTOR, vf_mode=SIMD}
 #   tle.scope("simd") stays as a compatibility alias (same op, same attributes).
 #   `tle.scope.cube()` / `tle.scope.vector()` are the core-mode spellings of
 #   the pre-existing `tle.scope(core_mode=...)`.
@@ -494,7 +496,7 @@ differential test (both selections must pass the same numeric tests).
 ```
  ┌─ flagtree (Triton frontend) ───────────────────────────────────────────────┐
  │ 1  python: tle.vload/vstore builtins, scope('simd') AST hook, residency     │
- │ 2  TTIR:   tile.simd_scope { tensor ops ; tile.vload ; tile.vstore }        │
+ │ 2  TTIR:   scope.scope (vf_mode=SIMD) { tile.vload ; tensor ops ; vstore } │
  └────────────────────────────────────────────────────────────────────────────┘
  ┌─ flir (CommonIR / TileIR) ─────────────────────────────────────────────────┐
  │ 3  CommonIR: tile.vload/tile.vstore ODS + verifier (V1..V8)                 │
@@ -556,11 +558,11 @@ Notes:
   `stride` attr, or a 2-D strided subview whose innermost extent is one 32B block.
 * Memory effects: `MemRead`/`MemWrite` on a `UB` buffer only. **Do not** mark them `Pure` —
   the existing `CommonIR_Op` default (no traits) plus explicit effects is what lets
-  `RecursiveMemoryEffects` on `SimdScopeOp` do CSE/DCE correctly across the boundary.
+  `RecursiveMemoryEffects` on `scope.scope` do CSE/DCE correctly across the boundary.
 
 ### 4.3 Stage 4 — `TileSimdLegalize`
 
-Input: `tile.simd_scope { … }` with tensors. Output: same region where every tensor op is
+Input: `scope.scope` marked `vf_mode=SIMD`, containing tensors. Output: same region where every tensor op is
 on the SIMD whitelist and every `tile.vload/vstore` has been normalised into the
 "canonical unfused" form of §2.4 (1 VL, NORM, no exotic dist).
 
@@ -710,7 +712,7 @@ with tle.scope.simd():
         e = d.to(tl.bfloat16)                      # ave.hir.vtruncf (even halfwords)
         tle.vstore(o_tile, e)                      # masked_store <NORM_B16> + PK -> PK_B32
 ```
-IR after stage 4 (`tile.simd_scope` → outlined `scope.scope`):
+IR after stage 4 (the SIMD `scope.scope` gets outlined):
 ```mlir
 %a  = vector.transfer_read %x[%c0], %zero : memref<64xf32, strided<[1],offset:?>, #hivm.address_space<ub>> -> vector<64xf32>
 %b  = vector.transfer_read %y[%c0], %zero : … -> vector<64xf32>
@@ -795,7 +797,7 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
    memrefs as byte-per-element, predicate tiles become a two-format hazard. Add a verifier
    rule: `i1` UB buffers may only be touched by `tile.vload/vstore` (and `tile.alloc/subview`).
 6. **Scope interaction with `lane-vectorize`.** Already handled in `simd-zsm`
-   (`has_tile_simd_scope` disables it). Keep: two vectorization models in one module is a
+   (`has_simd_scope` disables it). Keep: two vectorization models in one module is a
    debugging nightmare.
 7. **Over-read past the tile (V4b).** Every `vload` reads a whole register (256 B for NORM),
    so a tile that is not at least one VL from the end of its UB buffer reads out of bounds.
@@ -834,7 +836,7 @@ anything marked **deferred** is explicitly out of scope until noted.
 | R6 | Predicate tiles | `!tile.buf<[L], i1, UB>` = bit-packed, LSB-first, `L=256/128/64 → pb8/pb16/pb32`; only `tile.vload/vstore` may touch them. **M1** (type) / M2 (codegen) |
 | R7 | Semantic `dist` values | `dist` stays in the API. Only `ONEPT_*` and `PK4_B32` (quarter-pack) are *semantic*; everything else is a hint. **M1** |
 | R8 | Alignment provability | Static constants **and** affine reasoning over loop IVs (modulo the 32 B requirement). `tle.assume_aligned` as a later escape hatch. **M1** |
-| R9 | Scope spelling | `tle.scope.simd()` is the documented form, defined as sugar for `{tcore_type=VECTOR, vf_mode=SIMD}`; `tle.scope.cube()` / `tle.scope.vector()` are sugar for `core_mode="cube"|"vector"`. `tle.scope("simd"|"cube"|"vector")` and `tle.scope(core_mode=...)` remain working aliases. Contradictory combinations are rejected. **M1, implemented** |
+| R9 | Scope spelling | `tle.scope.simd()` is the documented form. **All three modes emit the same op** — a plain `scope.scope` — distinguished by attributes: `cube`/`vector` by `hivm.tcore_type`, `simd` by `hivm.tcore_type=VECTOR` **plus** `hivm.vf_mode=SIMD`. `tle.scope("simd"|"cube"|"vector")` and `tle.scope(core_mode=...)` remain working aliases; contradictions are rejected. **M1, implemented** |
 | R10 | Primitive names | `tle.vload` / `tle.vstore`, unchanged. One doc line distinguishes them from `tle.load`/`tle.dsa.copy` (GM↔UB) — these are UB↔register. **M1** |
 | R11 | `index=` on `tle.vstore` (element scatter) | Kept in the ODS, not implemented in M1; strided subviews cover the real cases. **deferred** |
 | R12 | v1 dtype set | f32 / bf16 / f16; f8e4/f8e5 and i8/i16 with the vsstb work. **M1** / M2 |
@@ -859,12 +861,22 @@ Consequences of R9 that the implementation must respect:
   attribute spelling.)
 * `vec_mode="simd"` is **not** used: it writes a free-form string attribute with zero consumers
   in AscendNPU-IR. The real attributes are `hivm.tcore_type` and `hivm.vf_mode`.
+* All three modes share one op and one code path (`_build_scope`). The SIMD region therefore
+  gets the standard live-in threading, but its **result list is forced empty**: registers do
+  not escape, and a name defined inside cannot be rebound or read after the region. `scope.scope`
+  is matched downstream by `(tcore_type=VECTOR, vf_mode=SIMD)`, so `--outline-scope` and
+  `lane-vectorize` need no new vocabulary.
 
 Implemented in this tree: `cann/extension/scope.py` (markers), `cann/extension/dispatch.py`
 (registration), `cann/extension/code_generator.py` (`_resolve_scope_mode`,
-`_scope_attrs_for_mode`, `_handle_simd_scope_with`), plus tests in
+`_scope_attrs_for_mode`, `_simd_scope_attrs`, shared `_build_scope`), the `vf_mode` attribute
+in `_build_mlir_attrs_from_scope_attrs`, `triton_ascend.cc::has_simd_scope`, the
+`SimdScope.cpp` matcher (now `scope.scope` + `vf_mode=SIMD`, rewritten in place), plus tests in
 `unittest/pytest_ut/test_scope.py` covering both spellings, the composed attributes, and the
 two rejection cases.
+
+The `tile.simd_scope` / `tile.simd_yield` ODS entries in flir are now unused (nothing emits
+them, and the builder bindings are gone); delete them in the flir repo when convenient.
 
 ---
 

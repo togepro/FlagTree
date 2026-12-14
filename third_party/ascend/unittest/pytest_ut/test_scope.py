@@ -21,6 +21,9 @@ class Options:
     enable_fp_fusion = True
     debug = False
     sanitize_overflow = True
+    # Read by the SIMD scope path only (tle.scope.simd()).
+    compile_on_910_95 = True
+    compile_mode = "simd"
 
 
 def compile_kernel(kernel, signature, constants):
@@ -146,6 +149,26 @@ def kernel_scope_attr_conflict(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
         tl.store(out_ptr + i, x, mask=i < n)
 
 
+@triton.jit
+def kernel_scope_simd(x_ptr, n, BLOCK: tl.constexpr):
+    """SIMD is a mode on the same scope.scope op, not a dedicated op.
+
+    The body is empty on purpose: this test pins the op and its attributes, not
+    the AVE lowering (which needs tle.vload/vstore and a 950 target).
+    """
+    with al.scope.simd():
+        pass
+
+
+@triton.jit
+def kernel_scope_simd_rebind(x_ptr, n, BLOCK: tl.constexpr):
+    """A SIMD scope may not rebind an outer name (the outer value would vanish)."""
+    x = tl.load(x_ptr + tl.arange(0, BLOCK), mask=tl.arange(0, BLOCK) < n)
+    with al.scope.simd():
+        x = x + 1.0
+    tl.store(x_ptr + tl.arange(0, BLOCK), x, mask=tl.arange(0, BLOCK) < n)
+
+
 # ============== Pytest tests ==============
 
 
@@ -234,6 +257,23 @@ def test_scope_attribute_spelling_conflict_rejected():
     with pytest.raises(ValueError, match="conflicting scope modes"):
         compile_kernel(kernel_scope_attr_conflict, {"x_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
                        {"BLOCK": 256})
+
+
+def test_scope_simd_is_the_same_op():
+    """`scope.simd()` emits scope.scope marked vf_mode=SIMD, not a dedicated op."""
+    mlir = compile_kernel(kernel_scope_simd, {"x_ptr": "*fp32", "n": "i32"}, {"BLOCK": 256})
+    assert "scope.scope" in mlir
+    assert "tile.simd_scope" not in mlir
+    assert "hivm.vf_mode" in mlir
+    assert "SIMD" in mlir
+    # SIMD implies the vector core.
+    assert "VECTOR" in mlir.upper()
+
+
+def test_scope_simd_tensor_escape_rejected():
+    """A SIMD scope may not rebind an outer name."""
+    with pytest.raises(ValueError, match="would rebind an outer name"):
+        compile_kernel(kernel_scope_simd_rebind, {"x_ptr": "*fp32", "n": "i32"}, {"BLOCK": 256})
 
 
 # ============== Main for manual testing ==============

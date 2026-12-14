@@ -119,10 +119,14 @@ def _scope_attrs_for_mode(context_expr, scope_attrs, mode):
     return scope_attrs
 
 
-def _handle_simd_scope_with(generator, node):
-    """Lower ``with tle.scope.simd():`` into a ``tile.simd_scope`` region."""
-    from triton.compiler.code_generator import enter_sub_region
+def _simd_scope_attrs(generator, node):
+    """Validate a SIMD scope and return the attributes that mark it.
 
+    A SIMD scope is a plain ``scope.scope`` like the cube/vector ones; what makes
+    it SIMD is ``hivm.tcore_type = VECTOR`` plus ``hivm.vf_mode = SIMD``. The
+    downstream pass finds it by that pair, so there is one scope op and one code
+    path instead of a dedicated ``tile.simd_scope`` op.
+    """
     context_expr = node.items[0].context_expr
     args = context_expr.args
     # Compatibility alias: `tle.scope("simd")`. Anything else (including
@@ -137,20 +141,7 @@ def _handle_simd_scope_with(generator, node):
         raise ValueError("cannot nest SIMD scopes")
     if any(isinstance(stmt, ast.Return) for stmt in ast.walk(node)):
         raise ValueError("return inside SIMD scope is unsupported")
-    scope_op = generator.builder.create_tile_simd_scope()
-    with enter_sub_region(generator) as (liveins, _):
-        generator.lscope = liveins.copy()
-        block = generator.builder.create_block_with_parent(scope_op.get_region(0), [])
-        generator.builder.set_insertion_point_to_start(block)
-        generator._tle_simd_scope = True
-        try:
-            generator.visit_compound_statement(node.body)
-            generator.builder.create_tile_simd_yield()
-            if liveins.keys() & generator.local_defs.keys():
-                raise ValueError("SIMD local values cannot rebind outer names; use vstore")
-        finally:
-            generator._tle_simd_scope = False
-    return None
+    return {"core_mode": "vector", "vf_mode": "simd"}
 
 
 def _py_value_to_mlir_attr(builder, value):
@@ -192,6 +183,12 @@ def _build_mlir_attrs_from_scope_attrs(builder, scope_attrs):
         elif k == "vec_mode":
             if v is not None:
                 mlir_attrs["vec_mode"] = builder.get_string_attr(v)
+        elif k == "vf_mode":
+            # Typed hivm.vf_mode attribute; `simd` marks a SIMD scope, which the
+            # lowering finds by (tcore_type=VECTOR, vf_mode=SIMD).
+            if v is not None:
+                from .core import MODE
+                mlir_attrs["hivm.vf_mode"] = builder.get_vf_mode_attr(MODE[v.upper()].value)
         elif k == "noinline":
             if not v:
                 mlir_attrs.pop("noinline")
@@ -223,23 +220,38 @@ def handle_scope_with(generator, node):
     """
     Handle 'with scope(...)' statements by creating a scope.scope operation.
 
-    This creates a scope.scope operation with a region for the scope block.
-    Uses SSA threading to properly handle variables modified inside the scope.
+    All three modes (cube / vector / simd) produce the same `scope.scope` op and
+    differ only in attributes; see `_simd_scope_attrs`.
 
     Args:
         generator: The CodeGenerator instance
         node: AST node for the with statement
     """
-    # Lazy imports to avoid circular dependency
-    from triton import language
-    from triton.compiler.code_generator import enter_sub_region, _is_triton_value, _is_triton_tensor
-
     context_expr = node.items[0].context_expr
     mode = _resolve_scope_mode(context_expr)
-    if mode == "simd":
-        return _handle_simd_scope_with(generator, node)
+    simd = mode == "simd"
+    if simd:
+        scope_attrs = _simd_scope_attrs(generator, node)
+    else:
+        scope_attrs = _scope_attrs_for_mode(context_expr, _extract_scope_attributes(context_expr), mode)
 
-    scope_attrs = _scope_attrs_for_mode(context_expr, _extract_scope_attributes(context_expr), mode)
+    # `tle.vload`/`tle.vstore` only accept a SIMD scope, and the body is visited
+    # twice (once into a throw-away block to discover the region's definitions),
+    # so the marker has to cover both visits.
+    previous_simd_scope = getattr(generator, "_tle_simd_scope", False)
+    if simd:
+        generator._tle_simd_scope = True
+    try:
+        _build_scope(generator, node, scope_attrs, simd=simd)
+    finally:
+        generator._tle_simd_scope = previous_simd_scope
+    return None
+
+
+def _build_scope(generator, node, scope_attrs, simd=False):
+    """Emit the ``scope.scope`` region for an already-validated scope."""
+    from triton import language
+    from triton.compiler.code_generator import enter_sub_region, _is_triton_value, _is_triton_tensor
 
     with enter_sub_region(generator) as sr:
         liveins, _ = sr
@@ -256,13 +268,22 @@ def handle_scope_with(generator, node):
         # (variables that exist in parent scope AND are modified in scope)
         names = []
         ret_types = []
-        for name in scope_defs:
-            scope_val = scope_defs[name]
-            ret_types.append(scope_val.type)
-            names.append(name)
-            if name in liveins:
-                live_val = liveins[name]
-                _verify_loop_carried_variable(_is_triton_value, _is_triton_tensor, name, scope_val, live_val)
+        if simd:
+            # SIMD values live in registers: nothing may escape the region, and
+            # rebinding an outer name would silently drop the outer value. The
+            # results stay empty, so `scope.return` carries no operands either.
+            rebound = liveins.keys() & scope_defs.keys()
+            if rebound:
+                raise ValueError(f"SIMD local value '{sorted(rebound)[0]}' would rebind an "
+                                 "outer name; write results out with tle.vstore")
+        else:
+            for name in scope_defs:
+                scope_val = scope_defs[name]
+                ret_types.append(scope_val.type)
+                names.append(name)
+                if name in liveins:
+                    live_val = liveins[name]
+                    _verify_loop_carried_variable(_is_triton_value, _is_triton_tensor, name, scope_val, live_val)
 
         # Convert Python primitives to MLIR attributes
         mlir_attrs = _build_mlir_attrs_from_scope_attrs(generator.builder, scope_attrs)
