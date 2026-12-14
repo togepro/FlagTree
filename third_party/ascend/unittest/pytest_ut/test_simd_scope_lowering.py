@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""IR-level tests for lowering an explicit SIMD scope (no device required).
+
+`tle.scope.simd()` becomes a `scope.scope` marked (tcore_type=VECTOR,
+vf_mode=SIMD); `CommonIRToHIVM` rewrites the tensor chain inside it to vector
+ops, which the shared AVE pipeline then turns into `ave.hir.*`. These tests pin
+that rewrite, which is the half of M1 that can run without an Ascend 950.
+"""
+import os
+
+os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
+import pytest
+import triton
+import triton.language as tl
+import triton.experimental.tle as tle
+from triton.compiler.compiler import ASTSource
+from triton.compiler.code_generator import ast_to_ttir
+from triton._C.libtriton import ir
+from triton._C.libtriton import passes as ir_passes
+from triton._C.libtriton import tle as tle_ir
+from triton._C.libtriton.ascend import ir as ascend_ir
+from triton._C.libtriton.ascend import passes as ascend_passes
+
+
+class Options:
+    num_warps = 4
+    num_stages = 3
+    num_ctas = 1
+    cluster_dims = (1, 1, 1)
+    enable_fp_fusion = True
+    debug = False
+    sanitize_overflow = True
+    compile_on_910_95 = True
+    compile_mode = "simd"
+
+
+def compile_and_lower(kernel, signature):
+    """TTIR -> CommonIRToHIVM, the pass that owns the SIMD rewrite."""
+    src = ASTSource(kernel, signature, {})
+    context = ir.context()
+    ir.load_dialects(context)
+    tle_ir.load_dialects(context)
+    tle_ir.load_tile_dialects(context)
+    ascend_ir.load_dialects(context)
+    module = ast_to_ttir(kernel, src, context, Options(), {}, {})
+    assert module.verify(), "TTIR is not legal"
+
+    pm = ir.pass_manager(context)
+    ir_passes.common.add_inliner(pm)
+    ascend_passes.ttir.add_commonir_to_hivm(pm)
+    pm.run(module, "commonir-to-hivm")
+    assert module.verify(), "IR is not legal after the SIMD lowering"
+    return str(module)
+
+
+# ============== Kernels ==============
+
+
+@triton.jit
+def kernel_add_mul(X, Y, O):
+    """The design note's add_mul_bf16, as far as it can go without a device."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    y = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.bfloat16, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        b = tle.vload(y)
+        c = a + b
+        d = c * a
+        tle.vstore(o, d.to(tl.bfloat16))
+
+
+@triton.jit
+def kernel_store_then_load(X, O):
+    """A store followed by a load of the same buffer needs a VST->VLD barrier."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(x, v)
+        w = tle.vload(x)
+        tle.vstore(x, w * 2.0)
+
+
+@triton.jit
+def kernel_scalar_literal(X, O):
+    """`v * 2.0` makes a tensor constant the inliner hoists out of the scope."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        tle.vstore(x, tle.vload(x) * 2.0)
+
+
+@triton.jit
+def kernel_unsupported(X, O):
+    """An op outside the register whitelist must be rejected, not miscompiled."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        tle.vstore(x, tl.sqrt(tle.vload(x)))
+
+
+# ============== Tests ==============
+
+
+def test_lowering_rewrites_the_register_chain():
+    """The region ends up as vector ops: the hardware minimum for add+mul+cast."""
+    mlir = compile_and_lower(kernel_add_mul, {"X": "*fp32", "Y": "*fp32", "O": "*bf16"})
+    # The boundary ops became transfer ops, the arithmetic stayed elementwise.
+    assert mlir.count("vector.transfer_read") == 2
+    assert mlir.count("vector.transfer_write") == 1
+    assert "arith.addf" in mlir
+    assert "arith.mulf" in mlir
+    assert "arith.truncf" in mlir
+    # Register types, not tensor types.
+    assert "vector<64xf32>" in mlir
+    assert "vector<64xbf16>" in mlir
+    assert "tensor<64xf32>" not in mlir
+    # Nothing of the frontend's boundary survives.
+    assert "tile.vload" not in mlir
+    assert "tile.vstore" not in mlir
+    # The scope is outlined as a SIMD vector function.
+    for attr in ("outline", "hivm.vector_function", "hivm.vf_mode", "SIMD"):
+        assert attr in mlir
+
+
+def test_lowering_inserts_store_load_barrier():
+    """A store then a load of one buffer is ordered explicitly."""
+    mlir = compile_and_lower(kernel_store_then_load, {"X": "*fp32", "O": "*fp32"})
+    assert "ave.hir.membar" in mlir
+    # VST_VLD is membar kind 1 in the AVE encoding.
+    assert "arith.constant 1 : i32" in mlir
+    # The barrier must sit between the write and the read it orders.
+    body = mlir[mlir.index("vector.transfer_write"):]
+    assert body.index("ave.hir.membar") < body.index("vector.transfer_read")
+
+
+def test_lowering_materializes_hoisted_constants():
+    """A tensor constant hoisted to the function entry still reaches the register."""
+    mlir = compile_and_lower(kernel_scalar_literal, {"X": "*fp32", "O": "*fp32"})
+    assert "arith.mulf" in mlir
+    assert "vector<64xf32>" in mlir
+    # The constant is rebuilt as a register value inside the region.
+    assert "dense<2.000000e+00> : vector<64xf32>" in mlir
+
+
+def test_lowering_rejects_unsupported_ops():
+    """Anything outside the register whitelist is a compile error."""
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_unsupported, {"X": "*fp32", "O": "*fp32"})
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"PASS {name}")

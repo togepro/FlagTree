@@ -1,23 +1,39 @@
 // Lower an explicit tile SIMD region before tensor bufferization. Logical
-// tensors live in the frontend; only the target region contains AVE vectors.
+// tensors live in the frontend; only the target region contains vectors.
 //
 // The region is a plain `scope.scope` marked (tcore_type=VECTOR,
 // vf_mode=SIMD) by the frontend (`with tle.scope.simd():`), not a dedicated op:
 // one scope op, one attribute pair, one code path shared with cube/vector
 // scopes. This pass finds it by that pair, marks it for outlining as a vector
-// function, and rewrites the whitelisted tensor chain in place.
+// function, and rewrites the whitelisted tensor chain in place:
+//
+//   tile.vload  -> vector.transfer_read   (UB -> register)
+//   arith.*     -> the same op on vectors (register -> register)
+//   tile.vstore -> vector.transfer_write  (register -> UB)
+//
+// Everything after that is the shared AVE pipeline: convert-vector-to-hivmave
+// turns the transfer ops into ave.hir.vload/masked_store and classifies the
+// distribution, analyze-vector-layout + ave-normalize-ops materialise it, and
+// convert-hivmave-to-ave-intrin emits the hardware instructions. This pass
+// therefore never builds an AVE op itself, except the one thing the generic
+// pipeline cannot infer: the VST->VLD memory barrier.
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/IR/IRMapping.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 
 namespace mlir::triton {
 namespace {
 using namespace mlir::hivmave;
+
+/// Total bits of one SIMD vector register (hivm::util::VL_BITS).
+constexpr int64_t kVectorRegisterBits = 2048;
 
 /// True when `op` is a scope.scope carrying the frontend's SIMD marker.
 static bool isSimdScope(scope::ScopeOp op) {
@@ -25,27 +41,64 @@ static bool isSimdScope(scope::ScopeOp op) {
   return mode && mode.getValue() == hivm::VFMode::SIMD;
 }
 
-static bool supportedBuffer(Value value, bool reading) {
-  auto ty = dyn_cast<MemRefType>(value.getType());
-  if (!ty || ty.getRank() != 1 || ty.getDimSize(0) != 64)
-    return false;
-  auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(ty.getMemorySpace());
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  return space && space.getAddressSpace() == hivm::AddressSpace::UB &&
-         succeeded(ty.getStridesAndOffset(strides, offset)) && strides[0] == 1 &&
-         (ty.getElementType().isF32() || (!reading && ty.getElementType().isBF16()));
+/// The register type for a logical tile: one flat vector, lanes in tile order.
+static VectorType toRegisterType(RankedTensorType tensor) {
+  return VectorType::get({tensor.getNumElements()}, tensor.getElementType());
 }
 
-/// Mark the scope for outlining as a SIMD vector function and rewrite its body.
-static LogicalResult lowerScope(scope::ScopeOp vf) {
-  auto loc = vf.getLoc();
+/// Ops that are elementwise in the register and lower through
+/// convert-arith-to-hivmave. Anything else is rejected rather than silently
+/// miscompiled.
+static bool isRegisterElementwise(Operation *op) {
+  return isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+             arith::MaximumFOp, arith::MinimumFOp, arith::NegFOp,
+             arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
+             arith::OrIOp, arith::XOrIOp, arith::ExtFOp, arith::TruncFOp,
+             arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
+             arith::FPToSIOp, arith::FPToUIOp, arith::UIToFPOp, arith::SelectOp,
+             arith::CmpFOp, arith::CmpIOp>(op);
+}
+
+/// Follow subviews/casts back to the buffer a register access really touches, so
+/// two accesses to different slices of one allocation are seen as aliasing.
+static Value getRootBuffer(Value memref) {
+  Value current = memref;
+  while (Operation *def = current.getDefiningOp()) {
+    if (auto subview = dyn_cast<memref::SubViewOp>(def))
+      current = subview.getSource();
+    else if (auto cast = dyn_cast<memref::CastOp>(def))
+      current = cast.getSource();
+    else if (auto reinterpret = dyn_cast<memref::ReinterpretCastOp>(def))
+      current = reinterpret.getSource();
+    else if (auto view = dyn_cast<memref::ViewOp>(def))
+      current = view.getSource();
+    else
+      break;
+  }
+  return current;
+}
+
+/// A tile the register boundary can read or write: a static, rank-one UB view.
+static LogicalResult checkTile(Operation *op, Value tile) {
+  auto memref = dyn_cast<MemRefType>(tile.getType());
+  if (!memref)
+    return op->emitOpError("expects a memref tile; the buffer was not materialised");
+  if (memref.getRank() != 1 || !memref.hasStaticShape())
+    return op->emitOpError("expects a static rank-one tile (M1); rank>1 tiles "
+                           "arrive with the strided-store work");
+  auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(memref.getMemorySpace());
+  if (!space || space.getAddressSpace() != hivm::AddressSpace::UB)
+    return op->emitOpError("expects a UB tile");
+  int64_t bits = memref.getDimSize(0) * memref.getElementTypeBitWidth();
+  if (bits > kVectorRegisterBits)
+    return op->emitOpError() << "tile is " << bits << " bits, but one SIMD "
+                             << "register holds " << kVectorRegisterBits;
+  return success();
+}
+
+/// Mark the scope for outlining as a SIMD vector function.
+static void markVectorFunction(scope::ScopeOp vf) {
   auto *ctx = vf.getContext();
-  // SIMD values are registers: a tensor cannot escape, so the op must not have
-  // results (the frontend already rejects this; keep it as a hard invariant).
-  if (vf.getNumResults() != 0)
-    return vf.emitError("a SIMD scope cannot yield values; "
-                        "write them out with tle.vstore");
   vf->setAttr("outline", UnitAttr::get(ctx));
   vf->setAttr("no_inline", UnitAttr::get(ctx));
   vf->setAttr("vector_mode", StringAttr::get(ctx, "vec"));
@@ -54,73 +107,200 @@ static LogicalResult lowerScope(scope::ScopeOp vf) {
               hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
   vf->setAttr("hivm.tcore_type",
               hivm::TCoreTypeAttr::get(ctx, hivm::TCoreType::VECTOR));
-  vf->setAttr("hivm.vf_mode",
-              hivm::VFModeAttr::get(ctx, hivm::VFMode::SIMD));
+  vf->setAttr("hivm.vf_mode", hivm::VFModeAttr::get(ctx, hivm::VFMode::SIMD));
+}
 
-  OpBuilder builder = OpBuilder::atBlockBegin(&vf.getRegion().front());
-  auto f32 = VectorType::get({64}, builder.getF32Type());
-  auto bf16 = VectorType::get({64}, builder.getBF16Type());
-  auto predicate = [&](int64_t width, PgePattern pattern) -> Value {
-    return builder.create<VFPgeOp>(loc, VectorType::get({width}, builder.getI1Type()),
-                                   PgePatternAttr::get(ctx, pattern));
+/// A vector-store followed by a vector-load of the same buffer needs an explicit
+/// barrier: the vector pipe does not order UB traffic for us. `ave-process-membar`
+/// only lowers barriers, it does not discover them, and a TLE user has no
+/// vocabulary for VST_VLD, so the pass inserts it.
+static void insertStoreLoadBarriers(Block &block) {
+  struct Access {
+    Operation *op;
+    Value root;
+    bool isWrite;
   };
-  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-  Value active = predicate(64, PgePattern::ALL);
-  IRMapping values;
-  SmallVector<Operation *> erase;
-  auto result = vf->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
-    if (op == vf.getOperation() || isa<VFPgeOp>(op)) return WalkResult::advance();
-    auto fail = [&](StringRef reason) {
-      op->emitError(reason);
-      return WalkResult::interrupt();
-    };
-    if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if (loop.getNumResults()) return fail("SIMD loop-carried values are unsupported");
-      return WalkResult::advance();
-    }
-    if (isa<scope::ReturnOp, memref::SubViewOp>(op)) return WalkResult::advance();
-    if (isa<arith::ConstantOp, arith::IndexCastOp, arith::AddIOp, arith::MulIOp>(op) &&
-        op->getResult(0).getType().isIntOrIndex()) return WalkResult::advance();
+  SmallVector<Access> accesses;
+  for (Operation &op : block) {
+    if (auto write = dyn_cast<vector::TransferWriteOp>(op))
+      accesses.push_back({&op, getRootBuffer(write.getBase()), true});
+    else if (auto read = dyn_cast<vector::TransferReadOp>(op))
+      accesses.push_back({&op, getRootBuffer(read.getBase()), false});
+  }
+  OpBuilder builder(&block, block.begin());
+  for (size_t index = 0; index < accesses.size(); ++index) {
+    const Access &access = accesses[index];
+    if (access.isWrite)
+      continue;
+    bool aliased = false;
+    for (size_t prev = 0; prev < index && !aliased; ++prev)
+      aliased = accesses[prev].isWrite && accesses[prev].root == access.root;
+    if (!aliased)
+      continue;
+    builder.setInsertionPoint(access.op);
+    auto kind = builder.create<arith::ConstantOp>(
+        access.op->getLoc(), builder.getI32Type(),
+        builder.getI32IntegerAttr(1 /* VST_VLD */));
+    builder.create<VFMemBarOp>(access.op->getLoc(), kind);
+  }
+}
+
+/// A logical tensor constant becomes a register constant. It is materialised
+/// inside the region even when the inliner hoisted it to the function entry,
+/// which is what makes a scalar-literal broadcast (`x * 2.0`) a live-in.
+static Value materializeRegisterConstant(OpBuilder &builder, Location loc,
+                                         arith::ConstantOp constant) {
+  auto tensor = dyn_cast<RankedTensorType>(constant.getType());
+  if (!tensor)
+    return Value();
+  auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
+  if (!dense)
+    return Value();
+  VectorType regType = toRegisterType(tensor);
+  auto values = llvm::to_vector(dense.getValues<Attribute>());
+  return builder.create<arith::ConstantOp>(
+      loc, regType, DenseElementsAttr::get(regType, values));
+}
+
+/// Rewrite the region in place: tensor ops become vector ops, the two boundary
+/// ops become transfer ops.
+static LogicalResult lowerBody(scope::ScopeOp vf) {
+  Block &block = vf.getRegion().front();
+  IRMapping registers; // logical tensor -> register vector
+  SmallVector<Operation *> original;
+  for (Operation &op : block)
+    original.push_back(&op);
+
+  OpBuilder builder(&block, block.begin());
+  for (Operation *op : original) {
+    if (isa<scope::ReturnOp>(op))
+      continue;
     builder.setInsertionPoint(op);
-    auto at = op->getLoc();
-    Value replacement;
-    if (auto load = dyn_cast<tile::VLoadOp>(op)) {
-      Value base = op->getOperand(0);
-      if (!supportedBuffer(base, true)) return fail("vload requires a contiguous 64xf32 UB view");
-      replacement = builder.create<VFLoadOp>(at, f32, base, zero).getResult(0);
-    } else if (isa<arith::AddFOp, arith::MulFOp>(op)) {
-      Value lhs = values.lookupOrNull(op->getOperand(0));
-      Value rhs = values.lookupOrNull(op->getOperand(1));
-      if (!lhs || !rhs || lhs.getType() != f32 || rhs.getType() != f32)
-        return fail("expected two scope-local FP32 tiles");
-      if (isa<arith::AddFOp>(op)) replacement = builder.create<VFAddOp>(at, f32, lhs, rhs, active);
-      else replacement = builder.create<VFMulOp>(at, f32, lhs, rhs, active);
-    } else if (auto trunc = dyn_cast<arith::TruncFOp>(op)) {
-      Value x = values.lookupOrNull(trunc.getIn());
-      auto ty = dyn_cast<RankedTensorType>(trunc.getType());
-      if (!x || x.getType() != f32 || !ty || !ty.getElementType().isBF16() || trunc.getRoundingmodeAttr())
-        return fail("SIMD narrowing requires default RTNE FP32 to BF16");
-      replacement = builder.create<VFTruncFOp>(at, bf16, x, active,
-          hivm::RoundModeAttr::get(ctx, hivm::RoundMode::RINT), builder.getBoolAttr(false),
-          VCVT_PartTypeAttr::get(ctx, VCVT_PartType::PART_EVEN), VCVT_ModeTypeAttr{});
-    } else if (isa<tile::VStoreOp>(op)) {
-      Value base = op->getOperand(0), x = values.lookupOrNull(op->getOperand(1));
-      if (!supportedBuffer(base, false) || !x || cast<MemRefType>(base.getType()).getElementType() !=
-              cast<VectorType>(x.getType()).getElementType()) return fail("vstore requires a matching contiguous UB view");
-      auto store = builder.create<VFMaskedStoreOp>(at, base, zero, active, x);
-      // Narrowed values occupy even halfwords. AVE normalization lowers PK
-      // to PK_B32 using the 64-lane source predicate, writing 128 bytes.
-      if (x.getType() == bf16)
-        store->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
-    } else {
-      return fail("unsupported operation in SIMD scope on Ascend 950");
+    Location loc = op->getLoc();
+
+    // Ops that carry no tensor value are left alone: address arithmetic, views
+    // and scalar constants. `tile.vstore` is the one no-result op we rewrite.
+    bool hasTensorResult = llvm::any_of(op->getResultTypes(), [](Type type) {
+      return isa<RankedTensorType>(type);
+    });
+    if (!hasTensorResult && !isa<tile::VStoreOp>(op)) {
+      if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
+              arith::ConstantOp, arith::IndexCastOp, arith::AddIOp,
+              arith::MulIOp, arith::SubIOp, arith::DivUIOp, arith::RemUIOp>(op))
+        continue;
+      return op->emitOpError("unsupported operation in a SIMD scope: it produces "
+                             "no tensor and is not address arithmetic");
     }
-    if (replacement) values.map(op->getResult(0), replacement);
-    erase.push_back(op);
-    return WalkResult::advance();
-  });
-  if (result.wasInterrupted()) return failure();
-  for (Operation *op : llvm::reverse(erase)) op->erase();
+
+    if (auto load = dyn_cast<tile::VLoadOp>(op)) {
+      // The buffer operand is already a memref here (TileAllocToMemRef ran
+      // earlier), so the ODS accessor, which casts to BufType, must not be used.
+      Value tile = op->getOperand(0);
+      if (failed(checkTile(op, tile)))
+        return failure();
+      auto tensor = dyn_cast<RankedTensorType>(load.getResult().getType());
+      if (!tensor)
+        return op->emitOpError("expects a ranked tensor result");
+      VectorType regType = toRegisterType(tensor);
+      Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+      Value padding =
+          builder.create<arith::ConstantOp>(loc, builder.getZeroAttr(tensor.getElementType()));
+      static const bool kInBounds[] = {true};
+      auto read = builder.create<vector::TransferReadOp>(
+          loc, regType, tile, ValueRange{zero}, padding,
+          ArrayRef<bool>(kInBounds, 1));
+      // The hint is carried for dumps; honouring it needs an AVE-side rewrite
+      // because the vector dialect has no distribution attribute.
+      if (auto dist = load.getDistAttr())
+        read->setAttr("tile.dist", dist);
+      registers.map(load.getResult(), read.getResult());
+      continue;
+    }
+
+    if (auto store = dyn_cast<tile::VStoreOp>(op)) {
+      // See VLoadOp: the destination is a memref by now, not a BufType.
+      Value tile = op->getOperand(0);
+      if (failed(checkTile(op, tile)))
+        return failure();
+      Value value = registers.lookupOrNull(store.getValue());
+      if (!value)
+        return op->emitOpError("stores a value that is not register-resident; "
+                               "bring it in with tle.vload");
+      Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+      static const bool kInBounds[] = {true};
+      auto write = builder.create<vector::TransferWriteOp>(
+          loc, value, tile, ValueRange{zero}, ArrayRef<bool>(kInBounds, 1));
+      if (auto dist = store.getDistAttr())
+        write->setAttr("tile.dist", dist);
+      continue;
+    }
+
+    if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+      // A tensor constant inside the region is a splat of register lanes.
+      if (!isa<RankedTensorType>(constant.getType()))
+        continue; // scalar/index constant, leave it
+      Value materialized = materializeRegisterConstant(builder, loc, constant);
+      if (!materialized)
+        return op->emitOpError("expects a dense tensor constant");
+      registers.map(constant.getResult(), materialized);
+      continue;
+    }
+
+    if (!isRegisterElementwise(op))
+      return op->emitOpError("unsupported operation in a SIMD scope");
+
+    SmallVector<Value> operands;
+    operands.reserve(op->getNumOperands());
+    for (Value operand : op->getOperands()) {
+      if (isa<RankedTensorType>(operand.getType())) {
+        Value mapped = registers.lookupOrNull(operand);
+        if (!mapped) {
+          // A hoisted tensor constant is a legal live-in: it costs nothing to
+          // rebuild in the register.
+          if (auto constant = operand.getDefiningOp<arith::ConstantOp>()) {
+            mapped = materializeRegisterConstant(builder, loc, constant);
+            if (mapped)
+              registers.map(operand, mapped);
+          }
+        }
+        if (!mapped)
+          return op->emitOpError()
+                 << "operates on a tensor defined outside the SIMD region; bring "
+                    "it in with tle.vload (operand defined by '"
+                 << operand.getDefiningOp()->getName() << "')";
+        operands.push_back(mapped);
+      } else {
+        operands.push_back(operand);
+      }
+    }
+    Operation *clone = op->clone();
+    clone->setOperands(operands);
+    for (Value result : clone->getResults()) {
+      if (auto tensor = dyn_cast<RankedTensorType>(result.getType()))
+        result.setType(toRegisterType(tensor));
+    }
+    builder.insert(clone);
+    for (auto [from, to] : llvm::zip(op->getResults(), clone->getResults()))
+      registers.map(from, to);
+  }
+
+  for (Operation *op : llvm::reverse(original))
+    if (!isa<scope::ReturnOp>(op))
+      op->erase();
+
+  insertStoreLoadBarriers(block);
+  return success();
+}
+
+static LogicalResult lowerScope(scope::ScopeOp vf) {
+  // Registers do not escape: the region must not yield values. The frontend
+  // already rejects this; keep it as a hard invariant.
+  if (vf.getNumResults() != 0)
+    return vf.emitError("a SIMD scope cannot yield values; "
+                        "write them out with tle.vstore");
+  if (failed(lowerBody(vf)))
+    return failure();
+  markVectorFunction(vf);
   return success();
 }
 } // namespace
@@ -128,9 +308,12 @@ static LogicalResult lowerScope(scope::ScopeOp vf) {
 LogicalResult lowerTileSimdScopes(ModuleOp module) {
   SmallVector<scope::ScopeOp> scopes;
   module.walk([&](scope::ScopeOp scope) {
-    if (isSimdScope(scope)) scopes.push_back(scope);
+    if (isSimdScope(scope))
+      scopes.push_back(scope);
   });
-  for (auto scope : scopes) if (failed(lowerScope(scope))) return failure();
+  for (auto scope : scopes)
+    if (failed(lowerScope(scope)))
+      return failure();
   return success();
 }
 } // namespace mlir::triton
