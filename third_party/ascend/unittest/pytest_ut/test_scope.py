@@ -190,6 +190,33 @@ def kernel_scope_simd_vload(X, O, N: tl.constexpr):
         tle.vstore(o, v * 2.0)
 
 
+@triton.jit
+def kernel_scope_simd_dist(X, O):
+    """The optional dist hint reaches the boundary ops."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x, "NORM")
+        tle.vstore(o, v, "PK_B32")
+
+
+@triton.jit
+def kernel_scope_simd_too_wide(X, O):
+    """A tile wider than one register is rejected."""
+    x = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        tle.vstore(o, tle.vload(x))
+
+
+@triton.jit
+def kernel_scope_simd_bad_dist(X, O):
+    """An unknown dist hint is rejected by the verifier."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        tle.vstore(x, tle.vload(x, "NOT_A_DIST"))
+
+
 # ============== Pytest tests ==============
 
 
@@ -305,6 +332,31 @@ def test_scope_simd_vload_vstore():
     # SIMD implies the vector core and the SIMD vector-function mode.
     assert "hivm.vf_mode" in mlir
     assert "SIMD" in mlir
+
+
+def test_scope_simd_dist_hint():
+    """`dist` is carried through to the boundary ops as a string hint."""
+    mlir = compile_kernel(kernel_scope_simd_dist, {"X": "*fp32", "O": "*fp32"}, {})
+    assert mlir.count('dist = "NORM"') == 1
+    assert mlir.count('dist = "PK_B32"') == 1
+
+
+def test_scope_simd_too_wide_rejected():
+    """A tile wider than one register is rejected by the frontend."""
+    with pytest.raises((RuntimeError, CompilationError)) as ei:
+        compile_kernel(kernel_scope_simd_too_wide, {"X": "*fp32", "O": "*fp32"}, {})
+    assert "one SIMD register holds 2048" in str(ei.value)
+
+
+def test_scope_simd_bad_dist_rejected(capfd):
+    """An unknown dist hint is rejected by the tile.vload verifier.
+
+    MLIR verifier diagnostics go to stderr, so the message is captured there
+    rather than from the exception.
+    """
+    with pytest.raises((RuntimeError, CompilationError)):
+        compile_kernel(kernel_scope_simd_bad_dist, {"X": "*fp32", "O": "*fp32"}, {})
+    assert "unknown dist hint" in capfd.readouterr().err
 
 
 def test_scope_simd_tensor_escape_rejected():

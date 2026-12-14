@@ -22,6 +22,7 @@
 #include "mlir/IR/Types.h"
 
 #include "ir.h"
+#include <optional>
 #include <stdexcept>
 
 using namespace mlir;
@@ -472,16 +473,33 @@ void init_tle_dsa_ir(py::module &&m) {
       // The ODS result constraint (AnyRankedTensor) makes getResult() return
       // TypedValue<RankedTensorType>, which has no pybind caster; the return
       // type annotation converts it to Value at the boundary.
-      .def("create_tile_vload", [](TritonOpBuilder &self, Value src) -> Value {
-        auto buf = dyn_cast<mlir::triton::tile::BufType>(src.getType());
-        if (!buf)
-          throw std::invalid_argument("vload requires a tile buffer");
-        auto type = RankedTensorType::get(buf.getShape(), buf.getElementType());
-        return self.create<mlir::triton::tile::VLoadOp>(type, src).getResult();
-      })
-      .def("create_tile_vstore", [](TritonOpBuilder &self, Value dst, Value value) {
-        self.create<mlir::triton::tile::VStoreOp>(dst, value);
-      })
+      // `dist` is the optional hardware-distribution hint: a plain string, so
+      // the dialect does not mirror the target's enum.
+      .def(
+          "create_tile_vload",
+          [](TritonOpBuilder &self, Value src,
+             std::optional<std::string> dist) -> Value {
+            auto buf = dyn_cast<mlir::triton::tile::BufType>(src.getType());
+            if (!buf)
+              throw std::invalid_argument("vload requires a tile buffer");
+            auto type = RankedTensorType::get(buf.getShape(), buf.getElementType());
+            StringAttr distAttr;
+            if (dist)
+              distAttr = self.getBuilder().getStringAttr(*dist);
+            return self.create<mlir::triton::tile::VLoadOp>(type, src, distAttr)
+                .getResult();
+          },
+          py::arg("src"), py::arg("dist") = py::none())
+      .def(
+          "create_tile_vstore",
+          [](TritonOpBuilder &self, Value dst, Value value,
+             std::optional<std::string> dist) {
+            StringAttr distAttr;
+            if (dist)
+              distAttr = self.getBuilder().getStringAttr(*dist);
+            self.create<mlir::triton::tile::VStoreOp>(dst, value, distAttr);
+          },
+          py::arg("dst"), py::arg("value"), py::arg("dist") = py::none())
       // tile.alloc — result type carries the memory space; pass it as the
       // $space attr
       .def("create_tile_alloc",

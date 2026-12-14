@@ -60,23 +60,69 @@ def builtin(fn: T) -> T:
     return wrapper
 
 
+#: Total bits of one SIMD vector register (hivm::util::VL_BITS). A tile that
+#: crosses UB and a register must fit in one of these.
+VL_BITS = 2048
+
+
+def _check_vreg_tile(buf, op):
+    """Validate the tile side of ``tle.vload``/``tle.vstore``.
+
+    The tile must be a buffer whose logical extent fits one register. Sub-register
+    tiles are legal: the tensor type says how many lanes are meaningful and the
+    backend masks the rest. The UB check and the shape/dtype match with the value
+    are enforced by the ``tile.vload``/``tile.vstore`` verifiers.
+    """
+    if not isinstance(buf, buffer):
+        raise TypeError(f"{op} expects a tle buffer tile, got {type(buf).__name__}")
+    numel = 1
+    for dim in buf.shape:
+        numel *= dim
+    bits = numel * buf.dtype.primitive_bitwidth
+    if bits > VL_BITS:
+        raise ValueError(f"{op}: tile is {numel} x {buf.dtype} = {bits} bits, but one SIMD "
+                         f"register holds {VL_BITS}; write a loop over smaller subviews")
+
+
 @tl.builtin
-def vload(src, _semantic=None, _generator=None):
-    """Read one UB tile as a ranked tensor snapshot inside a SIMD scope."""
-    if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(src, buffer):
-        raise ValueError("tle.vload requires a UB buffer inside tle.scope.simd()")
+def vload(src, dist=None, _semantic=None, _generator=None):
+    """Read one UB tile into a vector register inside ``tle.scope.simd()``.
+
+    The result is a ranked tensor with the tile's shape and dtype. A plain load
+    has no mask: the tensor type bounds the meaningful lanes, masking lanes is
+    ``tl.where``, and masking a tail belongs on the store.
+
+    ``dist`` is an optional hardware-distribution hint (``"NORM"``,
+    ``"UNPK_B16"``, ...). It exists to force a lowering when the intent is not
+    recoverable from the shapes, and to benchmark against the vendor frontend;
+    the target validates it.
+    """
+    if not getattr(_generator, "_tle_simd_scope", False):
+        raise ValueError("tle.vload requires tle.scope.simd()")
+    _check_vreg_tile(src, "tle.vload")
     ty = tl.block_type(src.dtype, list(src.shape))
-    return tl.tensor(_semantic.builder.create_tile_vload(src.handle), ty)
+    handle = _semantic.builder.create_tile_vload(src.handle, _unwrap_if_constexpr(dist))
+    return tl.tensor(handle, ty)
 
 
 @tl.builtin
-def vstore(dst, value, _semantic=None, _generator=None):
-    """Write every logical lane to the destination UB tile in order."""
-    if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(dst, buffer):
-        raise ValueError("tle.vstore requires a UB buffer inside tle.scope.simd()")
-    if not isinstance(value, tl.tensor) or value.type != tl.block_type(dst.dtype, list(dst.shape)):
-        raise ValueError("tle.vstore destination shape and dtype must match the tensor")
-    _semantic.builder.create_tile_vstore(dst.handle, value.handle)
+def vstore(dst, value, dist=None, _semantic=None, _generator=None):
+    """Write a vector register into a UB tile inside ``tle.scope.simd()``.
+
+    The value must already have the tile's dtype: TLE never converts on store, so
+    a narrowing store is written as ``tle.vstore(dst, x.to(tl.bfloat16))``. A
+    tail is written by masking the store (M2) or by storing a smaller subview.
+    """
+    if not getattr(_generator, "_tle_simd_scope", False):
+        raise ValueError("tle.vstore requires tle.scope.simd()")
+    _check_vreg_tile(dst, "tle.vstore")
+    if not isinstance(value, tl.tensor):
+        raise TypeError(f"tle.vstore expects a tensor value, got {type(value).__name__}")
+    expected = tl.block_type(dst.dtype, list(dst.shape))
+    if value.type != expected:
+        raise ValueError(f"tle.vstore value type {value.type} does not match the tile "
+                         f"{expected}; convert explicitly")
+    _semantic.builder.create_tile_vstore(dst.handle, value.handle, _unwrap_if_constexpr(dist))
 
 
 def is_builtin(fn) -> bool:
