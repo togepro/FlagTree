@@ -213,37 +213,6 @@ def test_simd_masked_load_store():
 
 
 @triton.jit
-def _simd_intlv_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr):
-    pid = tl.program_id(0)
-    a = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
-    b = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
-    z = tle.dsa.alloc((BLOCK, ), tl.float32, SPACE)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    tle.dsa.copy(A + offs, a, [BLOCK])
-    tle.dsa.copy(B + offs, b, [BLOCK])
-    with tle.scope("simd"):
-        for off in tl.range(0, BLOCK, TILE):
-            av = tle.vload(tle.dsa.subview(a, (off, ), (TILE, ), (1, )))
-            bv = tle.vload(tle.dsa.subview(b, (off, ), (TILE, ), (1, )))
-            lo, hi = tle.vintlv(av, bv)
-            lo2, hi2 = tle.vdintlv(lo, hi)
-            tle.vstore(tle.dsa.subview(z, (off, ), (TILE, ), (1, )), lo2 + hi2)
-    tle.dsa.copy(z, O + offs, [BLOCK])
-
-
-def test_simd_interleave_ir():
-    block, tile, n = 256, 64, 1024
-    torch.manual_seed(0)
-    a = torch.randn(n, device=DEVICE, dtype=torch.float32)
-    b = torch.randn(n, device=DEVICE, dtype=torch.float32)
-    out = torch.empty_like(a)
-    compiled = _simd_intlv_kernel.warmup(a, b, out, BLOCK=block, TILE=tile, SPACE=SPACE, grid=(n // block, ))
-    ttadapter = compiled.asm.get("ttadapter", "")
-    assert "ave.hir.vintlv" in ttadapter
-    assert "ave.hir.vdintlv" in ttadapter
-
-
-@triton.jit
 def _simd_predicate_kernel(A, B, O, BLOCK: tl.constexpr, TILE: tl.constexpr, SPACE: tl.constexpr,
                            DT: tl.constexpr):
     pid = tl.program_id(0)

@@ -115,28 +115,6 @@ def vstore(dst, value, mask=None, _semantic=None, _generator=None):
     _semantic.builder.create_tile_vstore_mask(dst.handle, value.handle, mask.handle)
 
 
-@tl.builtin
-def vintlv(lhs, rhs, _semantic=None, _generator=None):
-    """Pairwise interleave of two 64-lane tensors (``ave.hir.vintlv``)."""
-    if not getattr(_generator, "_tle_simd_scope", False):
-        raise ValueError("tle.vintlv requires tle.scope('simd')")
-    if not isinstance(lhs, tl.tensor) or not isinstance(rhs, tl.tensor) or lhs.type != rhs.type:
-        raise ValueError("tle.vintlv operands must be same-typed tensors")
-    res0, res1 = _semantic.builder.create_tile_vintlv(lhs.handle, rhs.handle)
-    return tl.tensor(res0, lhs.type), tl.tensor(res1, lhs.type)
-
-
-@tl.builtin
-def vdintlv(lhs, rhs, _semantic=None, _generator=None):
-    """Pairwise deinterleave of two 64-lane tensors (``ave.hir.vdintlv``)."""
-    if not getattr(_generator, "_tle_simd_scope", False):
-        raise ValueError("tle.vdintlv requires tle.scope('simd')")
-    if not isinstance(lhs, tl.tensor) or not isinstance(rhs, tl.tensor) or lhs.type != rhs.type:
-        raise ValueError("tle.vdintlv operands must be same-typed tensors")
-    res0, res1 = _semantic.builder.create_tile_vdintlv(lhs.handle, rhs.handle)
-    return tl.tensor(res0, lhs.type), tl.tensor(res1, lhs.type)
-
-
 def is_builtin(fn) -> bool:
     """
     Returns whether a function is a builtin function.

@@ -446,30 +446,6 @@ static LogicalResult lowerScope(tile::SimdScopeOp src) {
       auto op = builder.create<VFMaskedStoreOp>(at, base, zero, mask, x);
       if (vecTy.getElementType().isBF16() && vecTy.getDimSize(0) == 64)
         op->setAttr("functionType", FunctionDistTypeAttr::get(ctx, FunctionDistType::PK));
-    } else if (auto intlv = dyn_cast<tile::VIntlvOp>(op)) {
-      Value lhs = resolveTile(builder, values, intlv.getLhs(), at);
-      Value rhs = resolveTile(builder, values, intlv.getRhs(), at);
-      if (!lhs || !rhs || lhs.getType() != rhs.getType())
-        return fail("vintlv requires two same-typed scope-local tiles");
-      auto ty = lhs.getType();
-      auto ave = builder.create<VFInterleaveOp>(at, ty, ty, lhs, rhs,
-                                                Layout_Change::SPARSE);
-      values.map(intlv.getResult(0), ave.getResult(0));
-      values.map(intlv.getResult(1), ave.getResult(1));
-      erase.push_back(op);
-      return WalkResult::advance();
-    } else if (auto dintlv = dyn_cast<tile::VDeIntlvOp>(op)) {
-      Value lhs = resolveTile(builder, values, dintlv.getLhs(), at);
-      Value rhs = resolveTile(builder, values, dintlv.getRhs(), at);
-      if (!lhs || !rhs || lhs.getType() != rhs.getType())
-        return fail("vdintlv requires two same-typed scope-local tiles");
-      auto ty = lhs.getType();
-      auto ave = builder.create<VFDeInterleaveOp>(at, ty, ty, lhs, rhs,
-                                                  Layout_Change::SPARSE);
-      values.map(dintlv.getResult(0), ave.getResult(0));
-      values.map(dintlv.getResult(1), ave.getResult(1));
-      erase.push_back(op);
-      return WalkResult::advance();
     } else if (isa<tile::SimdYieldOp>(op)) {
       builder.create<scope::ReturnOp>(at, ValueRange{});
     } else {

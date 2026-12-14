@@ -88,16 +88,12 @@ a store is an element-granular masked store and may be narrower (the bf16
 narrowing path stores 64 of 128 lanes) but never wider.  The loop-carried-value
 and nesting restrictions still match the PR.
 
-## Masked and interleaved register access
+## Masked register access
 
 - `tle.vload(buf, mask)` / `tle.vstore(buf, value, mask)` accept a rank-1
   static `i1` tensor.  Masked loads select the loaded vector against zero
   (`vsel`); masked stores use the AVE masked store.  The predicate can be
   produced inside the scope by `arith.cmpf` / `arith.cmpi`.
-- `tle.vintlv(a, b)` / `tle.vdintlv(a, b)` return two tensors and lower to
-  `ave.hir.vintlv` / `ave.hir.vdintlv` with `Layout_Change::SPARSE`.  These are
-  explicit `tile.vintlv` / `tile.vdintlv` ops because the AVE intrinsic is
-  two-register-in/two-register-out, unlike `tl.interleave`/`tl.split`.
 
 Packed-bit predicates are reached through the same two entry points: an `int1`
 buffer is a predicate register, so `tle.vload(pred_buf)` / `tle.vstore(pred_buf,
@@ -134,8 +130,7 @@ type).  Consequences:
   - checks that the `ttadapter` stage contains `ave.hir.vload`,
     `ave.hir.vadd`, `ave.hir.vmul`, and `ave.hir.masked_store`;
   - includes extended arithmetic (sub/div/max/abs/sqrt), scalar immediates,
-    integer/bitwise arithmetic, masked load/store, and an IR check for
-    `ave.hir.vintlv` / `ave.hir.vdintlv`;
+    integer/bitwise arithmetic, and masked load/store;
   - checks the `int1` predicate round-trip (`pst` then `pld`) numerically and
     asserts `func_dist_type<pb32/pb16/pb8>` for 64/128/256 lanes.
 - Existing `tle.dsa` bridge/arith/slice tests remain the regression baseline on

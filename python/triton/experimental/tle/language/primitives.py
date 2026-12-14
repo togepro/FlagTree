@@ -137,8 +137,6 @@ TLE_PRIMITIVES = frozenset({
     # TLE-Lite (tileir): simd
     "vload",
     "vstore",
-    "vintlv",
-    "vdintlv",
 })
 
 if _EXPORT_BUFFER_ACCESS_ALIASES:

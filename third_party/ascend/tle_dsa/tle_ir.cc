@@ -498,18 +498,6 @@ void init_tle_dsa_ir(py::module &&m) {
                                           Value value, Value mask) {
         self.create<mlir::triton::tile::VStoreMaskOp>(dst, value, mask);
       })
-      .def("create_tile_vintlv", [](TritonOpBuilder &self, Value lhs,
-                                    Value rhs) -> py::tuple {
-        auto ty = lhs.getType();
-        auto op = self.create<mlir::triton::tile::VIntlvOp>(ty, ty, lhs, rhs);
-        return py::make_tuple(op.getResult(0), op.getResult(1));
-      })
-      .def("create_tile_vdintlv", [](TritonOpBuilder &self, Value lhs,
-                                     Value rhs) -> py::tuple {
-        auto ty = lhs.getType();
-        auto op = self.create<mlir::triton::tile::VDeIntlvOp>(ty, ty, lhs, rhs);
-        return py::make_tuple(op.getResult(0), op.getResult(1));
-      })
       // tile.alloc — result type carries the memory space; pass it as the
       // $space attr
       .def("create_tile_alloc",
