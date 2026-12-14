@@ -598,9 +598,15 @@ Three things that only show up once it runs on real IR, worth knowing before tou
 * **The inliner hoists tensor constants out of the scope**, so `v * 2.0` arrives as a tensor
   live-in. That is legal (a constant is free to rebuild), so the pass materialises it in the
   register rather than rejecting it — otherwise every scalar literal would need a `vload`.
-* **M1 limits** are diagnostics, not silent gaps: rank-one tiles only (rank-2 arrives with
-  the strided-store work), `arith` elementwise only (no `math.*`, no `tt.reduce`), and no
-  loop-carried values yet.
+* **An `scf.for` with tensor iter_args** is rebuilt with register iter_args and results, its
+  body rewritten by the same sequence logic. The rewrite is re-entrant, so nested loops work;
+  loop-local names live in a copy of the value map, so live-ins stay visible and loop-locals do
+  not leak. A carried tensor that is not register-resident is a diagnostic.
+* **Whitelist**: `arith` elementwise plus exactly the `math.*` ops `ArithToHIVMAVE` lowers
+  (`sqrt`, `rsqrt`, `exp`, `log`, `absf`, `absi`, `round`, `fma`). A wider list would only move
+  the failure downstream.
+* **M1 limits** are diagnostics, not silent gaps: rank-one tiles only (rank-2 arrives with the
+  strided-store work) and no `tt.reduce`/`tt.interleave` yet.
 
 ### 4.4 Stage 5 — `TileSimdSelect` (fusion, cost-driven)
 
@@ -789,7 +795,7 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
 | M | Content | Exit criteria |
 |---|---|---|
 | **M0** (have) | `simd-zsm`: `tile.vload/vstore` → hand-whitelisted AVE rewrite, f32/64 only | `add_mul_bf16` numeric pass on 950 |
-| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **in progress**: ODS/verifier ✅, frontend parameters ✅, the rewrite + membar ✅ (4 IR tests), `add_mul_bf16` produces the six ops ✅. Remaining: rank-2 tiles, loop-carried values, `math.*`/`tt.reduce`, masked store. |
+| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **mostly done**: ODS/verifier ✅, frontend parameters ✅, the rewrite + membar ✅, `math.*` ✅, register loop-carried values ✅, `add_mul_bf16` produces the six ops ✅ (24 tests). Remaining: rank-2 tiles, `tt.reduce`/`tt.interleave`, masked store. |
 | **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via synthesized index; vsstb/ONEPT/vscatter (just emit the strided / 1-element / VL1-masked form); DINTLV fusion; membar insertion | the 4 fp4/norm/rope/vsstb kernel idioms pass |
 | **M3** | cost model (§3) for the non-dominant choices; spill model deferred | benchmark parity with TLA on the 4 `tla_ut/vector/*` kernels |
 | **M4** | i64, `elem=` reinterpret, US/DS/SPLT/BDINTLV (probe first) | optional |
