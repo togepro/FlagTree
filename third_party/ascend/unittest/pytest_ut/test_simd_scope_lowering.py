@@ -171,6 +171,29 @@ def kernel_reduce_sum(X):
 
 
 @triton.jit
+def kernel_interleave(X):
+    """tl.interleave is join + reshape: the flat register interleaves directly."""
+    a_buf = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    b_buf = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(a_buf)
+        b = tle.vload(b_buf)
+        tle.vstore(o, tl.interleave(a, b))
+
+
+@triton.jit
+def kernel_split(X):
+    """tl.split is the matching deinterleave."""
+    i = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(i)
+        even, odd = tl.split(v.reshape(32, 2))
+        tle.vstore(o, even)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -300,6 +323,22 @@ def test_lowering_reduce_sum_kind():
     """The combining kind comes from the reduction's combiner op."""
     mlir = compile_and_lower(kernel_reduce_sum, {"X": "*fp32"})
     assert "vector.reduction <add>" in mlir
+
+
+def test_lowering_interleave():
+    """Interleaving two registers is one vector op, not a data movement."""
+    mlir = compile_and_lower(kernel_interleave, {"X": "*fp32"})
+    assert "vector.interleave" in mlir
+    assert "tt.join" not in mlir
+    assert "vector<64xf32>" in mlir
+
+
+def test_lowering_split():
+    """Splitting a register deinterleaves it; the reshape costs nothing."""
+    mlir = compile_and_lower(kernel_split, {"X": "*fp32"})
+    assert "vector.deinterleave" in mlir
+    assert "tt.split" not in mlir
+    assert "tt.reshape" not in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

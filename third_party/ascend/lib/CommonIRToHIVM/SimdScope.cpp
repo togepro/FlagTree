@@ -546,6 +546,50 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       continue;
     }
 
+    // tl.interleave is tl.join + reshape; on the flat register the join *is* the
+    // interleave (the joined minor dimension is already lane order) and the
+    // reshape is a shape-only change.
+    if (auto join = dyn_cast<triton::JoinOp>(op)) {
+      Value lhs = registers.lookupOrNull(join.getLhs());
+      Value rhs = registers.lookupOrNull(join.getRhs());
+      if (!lhs || !rhs)
+        return op->emitOpError("joins a tensor that is not register-resident");
+      registers.map(join.getResult(),
+                    builder.create<vector::InterleaveOp>(loc, lhs, rhs));
+      replaced.push_back(op);
+      continue;
+    }
+
+    if (auto split = dyn_cast<triton::SplitOp>(op)) {
+      Value src = registers.lookupOrNull(split.getSrc());
+      if (!src)
+        return op->emitOpError("splits a tensor that is not register-resident");
+      auto deinterleaved = builder.create<vector::DeinterleaveOp>(loc, src);
+      registers.map(split.getOutLHS(), deinterleaved.getResult(0));
+      registers.map(split.getOutRHS(), deinterleaved.getResult(1));
+      replaced.push_back(op);
+      continue;
+    }
+
+    // A unit dimension or a reshape is a shape change, not a data movement: the
+    // flat register form is identical, so neither needs an instruction.
+    if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+      Value src = registers.lookupOrNull(expand.getSrc());
+      if (!src)
+        return op->emitOpError("expands a tensor that is not register-resident");
+      registers.map(expand.getResult(), src);
+      replaced.push_back(op);
+      continue;
+    }
+    if (auto reshape = dyn_cast<triton::ReshapeOp>(op)) {
+      Value src = registers.lookupOrNull(reshape.getSrc());
+      if (!src)
+        return op->emitOpError("reshapes a tensor that is not register-resident");
+      registers.map(reshape.getResult(), src);
+      replaced.push_back(op);
+      continue;
+    }
+
     if (!isRegisterElementwise(op))
       return op->emitOpError("unsupported operation in a SIMD scope");
 
