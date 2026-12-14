@@ -572,29 +572,35 @@ Notes:
   the explicit effects are what lets `RecursiveMemoryEffects` on `scope.scope` do CSE/DCE
   correctly across the boundary.
 
-### 4.3 Stage 4 — `TileSimdLegalize`
+### 4.3 Stage 4 — `TileSimdLegalize` (implemented)
 
-Input: `scope.scope` marked `vf_mode=SIMD`, containing tensors. Output: same region where every tensor op is
-on the SIMD whitelist and every `tile.vload/vstore` has been normalised into the
-"canonical unfused" form of §2.4 (1 VL, NORM, no exotic dist).
+Input: `scope.scope` marked `vf_mode=SIMD`, containing tensors. Output: the same region with
+register types, plus the outlining attributes.
 
-Steps:
-1. **Residency inference** per P4. Any tensor that is vreg-resident but produced by a
-   non-whitelisted op → error with a pointer to the offending op.
-2. **Whitelist** (v1): `arith.{add,sub,mul,div,max,min,and,or,xor,neg,extf,truncf,fptosi,
-   sitofp,cmpf,select}`, `math.{exp,sqrt,rsqrt,log,abs}`, `tt.reduce` (→ `vcadd/vcmax/vcmin`),
-   `tt.interleave`, `tt.split`, `tt.reshape`, `tt.broadcast`, `tt.expand_dims`,
-   `tt.where`, `tt.gather`, plus `tile.vload/vstore`. Everything else → error.
-3. **Flatten**: assign lanes; a tensor of `L` elements of width `W` maps to
-   `vector<L x W>`; if `L*W > 2048` the op is rejected (P3) with a message that names the
-   loop to write.
-4. **Mask synthesis**: a tensor whose lane count is a power-of-two *sub-multiple* of the VL
-   gets a static `pge` predicate (`vector.constant_mask` / `ave.hir.pge <VLL>`), which the
-   existing `PLTToPGE`/`pge` normalisation and the mask analysis consume. A dynamic tail
-   (`tl.arange(0,L) < n`) stays a comparison → `vcmps` → mask.
-5. **Boundary**: `tile.vload → vector.transfer_read` (or `vector.maskedload` when a mask
-   is present) in `vector.transfer_read`'s masked form, `tile.vstore → vector.transfer_write`
-   / `vector.maskedstore`, `index` → `vector.gather` / `ave.hir.vscatter`.
+Steps, as implemented:
+
+1. **Find** the scope by `(scope.scope, vf_mode=SIMD)`; reject a region with results.
+2. **Walk the block in order**, mapping every logical tensor to a register value:
+   * `tile.vload` → `vector.transfer_read` (`in_bounds = [true]`, zero padding);
+   * `arith` elementwise → the same op cloned onto `vector<LxT>`;
+   * tensor constants → register constants;
+   * `tile.vstore` → `vector.transfer_write`;
+   * address arithmetic, views and scalar constants are left alone.
+3. **Insert `VST_VLD` barriers**: a `transfer_write` and a later `transfer_read` whose root
+   buffers (after walking subviews/casts) match get an `ave.hir.membar` between them.
+4. **Mark** the scope for outlining (`outline`, `no_inline`, `vector_mode`, `hivm.*`).
+
+Three things that only show up once it runs on real IR, worth knowing before touching it:
+
+* **The ODS accessors cannot be used here.** `VLoadOp::getSrc()` casts the operand to
+  `BufType`, but `TileAllocToMemRef` has already run, so the operand is a `memref`. Use
+  `op->getOperand(0)`.
+* **The inliner hoists tensor constants out of the scope**, so `v * 2.0` arrives as a tensor
+  live-in. That is legal (a constant is free to rebuild), so the pass materialises it in the
+  register rather than rejecting it — otherwise every scalar literal would need a `vload`.
+* **M1 limits** are diagnostics, not silent gaps: rank-one tiles only (rank-2 arrives with
+  the strided-store work), `arith` elementwise only (no `math.*`, no `tt.reduce`), and no
+  loop-carried values yet.
 
 ### 4.4 Stage 5 — `TileSimdSelect` (fusion, cost-driven)
 
@@ -783,7 +789,7 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
 | M | Content | Exit criteria |
 |---|---|---|
 | **M0** (have) | `simd-zsm`: `tile.vload/vstore` → hand-whitelisted AVE rewrite, f32/64 only | `add_mul_bf16` numeric pass on 950 |
-| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | same kernel produces the §4.8 IR; `bf16` and `f16` supported; e2e numeric tests |
+| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **in progress**: ODS/verifier ✅, frontend parameters ✅, the rewrite + membar ✅ (4 IR tests), `add_mul_bf16` produces the six ops ✅. Remaining: rank-2 tiles, loop-carried values, `math.*`/`tt.reduce`, masked store. |
 | **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via synthesized index; vsstb/ONEPT/vscatter (just emit the strided / 1-element / VL1-masked form); DINTLV fusion; membar insertion | the 4 fp4/norm/rope/vsstb kernel idioms pass |
 | **M3** | cost model (§3) for the non-dominant choices; spill model deferred | benchmark parity with TLA on the 4 `tla_ut/vector/*` kernels |
 | **M4** | i64, `elem=` reinterpret, US/DS/SPLT/BDINTLV (probe first) | optional |
@@ -850,7 +856,7 @@ anything marked **deferred** is explicitly out of scope until noted.
 | R2 | `mask`/`other` on `tle.vload` | **Removed** for the plain form (the backend does not zero inactive lanes for rank-1 masked reads; it pushes the mask into consumers). `mask` is valid **only with `index`**, where it is a real `vgather` operand and inactive lanes read 0. Tails are masked on the store. **M1** |
 | R3 | Sub-VL bounds contract | A load reads one full VL (256 B) regardless of the tile's logical size ⇒ the source needs 256 B of readable, in-bounds UB behind the base, or a `dist` whose read extent fits. Verifier checks static cases against the `tile.alloc` shape; UB allocations are rounded to 256 B. **M1** |
 | R4 | Tiles larger than one VL | **Rejected** in M1 (no auto-unroll). **M1** |
-| R5 | Pass ownership | ODS + verifier + `TileSimdLegalize`/`TileSimdSelect` live in **flir** (`mlir-ext/Dialect/CommonIR/Transforms/`); flagtree only wires the pipeline; the arch cost table is injected by the target. **M1** |
+| R5 | Pass ownership | ODS + verifier in **flir**; `TileSimdLegalize` in **flagtree** (`third_party/ascend/lib/CommonIRToHIVM/SimdScope.cpp`). **Revised**: the pass has to recognise a `hivm.vf_mode` attribute and insert `ave.hir.membar`, so it cannot live in a target-neutral repo. **M1, implemented** |
 | R6 | Predicate tiles | `!tile.buf<[L], i1, UB>` = bit-packed, LSB-first, `L=256/128/64 → pb8/pb16/pb32`; only `tile.vload/vstore` may touch them. **M1** (type) / M2 (codegen) |
 | R7 | Semantic `dist` values | `dist` stays in the API. Only `ONEPT_*` and `PK4_B32` (quarter-pack) are *semantic*; everything else is a hint. **M1** |
 | R8 | Alignment provability | Static constants **and** affine reasoning over loop IVs (modulo the 32 B requirement). `tle.assume_aligned` as a later escape hatch. **M1** |
@@ -990,6 +996,22 @@ No 950DT is required to *build*; it is required to *run*. The recipe that works:
   LLVM input pinned to `f6ded0be` (the tarball already in the store). `--impure` is required
   because that variant references the store path directly.
 * `MAX_JOBS=4 python -m pip install -e . --no-build-isolation -v`
+* **Set the NVIDIA toolchain paths to skip the unconditional download.** `setup.py` fetches
+  `cuda_nvcc`/`cudart`/`cupti`/`cuobjdump`/`nvdisasm` on *every* build, even for the ascend
+  backend, and that download is the slowest and flakiest part of a rebuild. Each is skipped
+  when its `TRITON_*_PATH` variable is already set, so pointing them anywhere existing makes
+  the build network-free:
+
+  ```
+  C=$HOME/.triton/nvidia
+  TRITON_PTXAS_PATH=$C TRITON_PTXAS_BLACKWELL_PATH=$C TRITON_CUOBJDUMP_PATH=$C \
+  TRITON_NVDISASM_PATH=$C TRITON_CUDACRT_PATH=$C TRITON_CUDART_PATH=$C \
+  TRITON_CUPTI_INCLUDE_PATH=$C TRITON_CUPTI_LIB_PATH=$C
+  ```
+
+* `TRITON_OFFLINE_BUILD=ON` is **not** the way to do this: it also sends
+  `download_flagtree_third_party` down an offline-copy path that requires
+  `FLAGTREE_OFFLINE_BUILD_DIR` and fails without it.
 * `AscendNPU-IR` must exist at `third_party/ascend/AscendNPU-IR`; the branch pins
   `f76cedc6`. It is *not* vendored in the tree, and `setup.py` will otherwise fetch it.
 * flagtree sets `BISHENGIR_BUILD_STANDALONE_IR_ONLY=ON` (`cmake/FlagTreeOptions.cmake:118`),
