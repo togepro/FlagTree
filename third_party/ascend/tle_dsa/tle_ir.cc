@@ -477,7 +477,7 @@ void init_tle_dsa_ir(py::module &&m) {
       // the dialect does not mirror the target's enum.
       .def(
           "create_tile_vload",
-          [](TritonOpBuilder &self, Value src,
+          [](TritonOpBuilder &self, Value src, std::optional<Value> index,
              std::optional<std::string> dist) -> Value {
             auto buf = dyn_cast<mlir::triton::tile::BufType>(src.getType());
             if (!buf)
@@ -486,10 +486,12 @@ void init_tle_dsa_ir(py::module &&m) {
             StringAttr distAttr;
             if (dist)
               distAttr = self.getBuilder().getStringAttr(*dist);
-            return self.create<mlir::triton::tile::VLoadOp>(type, src, distAttr)
+            return self.create<mlir::triton::tile::VLoadOp>(
+                       type, src, index.value_or(Value()), distAttr)
                 .getResult();
           },
-          py::arg("src"), py::arg("dist") = py::none())
+          py::arg("src"), py::arg("index") = py::none(),
+          py::arg("dist") = py::none())
       .def(
           "create_tile_vstore",
           [](TritonOpBuilder &self, Value dst, Value value,

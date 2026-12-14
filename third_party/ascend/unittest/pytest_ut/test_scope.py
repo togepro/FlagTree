@@ -196,8 +196,8 @@ def kernel_scope_simd_dist(X, O):
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     with al.scope.simd():
-        v = tle.vload(x, "NORM")
-        tle.vstore(o, v, "PK_B32")
+        v = tle.vload(x, dist="NORM")
+        tle.vstore(o, v, dist="PK_B32")
 
 
 @triton.jit
@@ -214,7 +214,7 @@ def kernel_scope_simd_bad_dist(X, O):
     """An unknown dist hint is rejected by the verifier."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     with al.scope.simd():
-        tle.vstore(x, tle.vload(x, "NOT_A_DIST"))
+        tle.vstore(x, tle.vload(x, dist="NOT_A_DIST"))
 
 
 # ============== Pytest tests ==============

@@ -257,6 +257,27 @@ def _build_scope(generator, node, scope_attrs, simd=False):
         liveins, _ = sr
         ip, last_loc = generator._get_insertion_point_and_loc()
 
+        if simd:
+            # Nothing escapes a SIMD scope (values live in registers), so there is
+            # nothing for the generic path's throw-away pass over the body to
+            # discover: build the region and visit once. Besides being cheaper,
+            # this keeps the region's ops from being created and destroyed in a
+            # scratch block, which leaves no dangling values behind.
+            scope_op = generator.builder.create_scope_op(
+                _build_mlir_attrs_from_scope_attrs(generator.builder, scope_attrs), [])
+            entry_block = generator.builder.create_block_with_parent(scope_op.get_region(0), [])
+            generator._set_insertion_point_and_loc(ip, last_loc)
+            generator.builder.set_insertion_point_to_start(entry_block)
+            generator.lscope = liveins.copy()
+            generator.visit_compound_statement(node.body)
+            rebound = liveins.keys() & generator.local_defs.keys()
+            if rebound:
+                raise ValueError(f"SIMD local value '{sorted(rebound)[0]}' would rebind an "
+                                 "outer name; write results out with tle.vstore")
+            generator.builder.set_insertion_point_to_end(entry_block)
+            generator.builder.scope_return([])
+            return None
+
         # This implementation is similar to visit_while
         dummy = generator.builder.create_block()
         generator.builder.set_insertion_point_to_start(dummy)
@@ -268,22 +289,13 @@ def _build_scope(generator, node, scope_attrs, simd=False):
         # (variables that exist in parent scope AND are modified in scope)
         names = []
         ret_types = []
-        if simd:
-            # SIMD values live in registers: nothing may escape the region, and
-            # rebinding an outer name would silently drop the outer value. The
-            # results stay empty, so `scope.return` carries no operands either.
-            rebound = liveins.keys() & scope_defs.keys()
-            if rebound:
-                raise ValueError(f"SIMD local value '{sorted(rebound)[0]}' would rebind an "
-                                 "outer name; write results out with tle.vstore")
-        else:
-            for name in scope_defs:
-                scope_val = scope_defs[name]
-                ret_types.append(scope_val.type)
-                names.append(name)
-                if name in liveins:
-                    live_val = liveins[name]
-                    _verify_loop_carried_variable(_is_triton_value, _is_triton_tensor, name, scope_val, live_val)
+        for name in scope_defs:
+            scope_val = scope_defs[name]
+            ret_types.append(scope_val.type)
+            names.append(name)
+            if name in liveins:
+                live_val = liveins[name]
+                _verify_loop_carried_variable(_is_triton_value, _is_triton_tensor, name, scope_val, live_val)
 
         # Convert Python primitives to MLIR attributes
         mlir_attrs = _build_mlir_attrs_from_scope_attrs(generator.builder, scope_attrs)

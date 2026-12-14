@@ -194,6 +194,17 @@ def kernel_split(X):
 
 
 @triton.jit
+def kernel_gather(X, N):
+    """An indexed read gathers: lane i takes the element at index[i]."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        index = tl.arange(0, 64) % 8
+        v = tle.vload(x, index)
+        tle.vstore(o, v)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -339,6 +350,16 @@ def test_lowering_split():
     assert "vector.deinterleave" in mlir
     assert "tt.split" not in mlir
     assert "tt.reshape" not in mlir
+
+
+def test_lowering_gather():
+    """An indexed read becomes a vector.gather with a zero passthrough."""
+    mlir = compile_and_lower(kernel_gather, {"X": "*fp32", "N": "i32"})
+    assert "vector.gather" in mlir
+    assert "vector.transfer_read" not in mlir
+    # The passthrough must be a zero splat: the AVE gather lowering rejects a
+    # select, so a non-zero passthrough would need an explicit vsel.
+    assert "dense<0.000000e+00> : vector<64xf32>" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

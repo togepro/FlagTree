@@ -85,7 +85,7 @@ def _check_vreg_tile(buf, op):
 
 
 @tl.builtin
-def vload(src, dist=None, _semantic=None, _generator=None):
+def vload(src, index=None, dist=None, _semantic=None, _generator=None):
     """Read one UB tile into a vector register inside ``tle.scope.simd()``.
 
     The result is a ranked tensor with the tile's shape and dtype. A plain load
@@ -96,12 +96,29 @@ def vload(src, dist=None, _semantic=None, _generator=None):
     ``"UNPK_B16"``, ...). It exists to force a lowering when the intent is not
     recoverable from the shapes, and to benchmark against the vendor frontend;
     the target validates it.
+
+    ``index`` turns the read into a gather: lane *i* takes the tile element at
+    offset ``index[i]``, so one index per result lane, 16-bit for 16-bit data and
+    32-bit otherwise.
     """
     if not getattr(_generator, "_tle_simd_scope", False):
         raise ValueError("tle.vload requires tle.scope.simd()")
     _check_vreg_tile(src, "tle.vload")
+    index = _unwrap_if_constexpr(index)
+    if index is not None:
+        if not isinstance(index, tl.tensor):
+            raise TypeError(f"tle.vload index must be a tensor, got {type(index).__name__}")
+        lanes = 1
+        for dim in src.shape:
+            lanes *= dim
+        wanted_bits = 16 if src.dtype.primitive_bitwidth == 16 else 32
+        wanted = tl.block_type(tl.int16 if wanted_bits == 16 else tl.int32, [lanes])
+        if index.type != wanted:
+            raise ValueError(f"tle.vload index type {index.type} does not match the "
+                             f"tile lanes {wanted}")
     ty = tl.block_type(src.dtype, list(src.shape))
-    handle = _semantic.builder.create_tile_vload(src.handle, _unwrap_if_constexpr(dist))
+    handle = _semantic.builder.create_tile_vload(
+        src.handle, None if index is None else index.handle, _unwrap_if_constexpr(dist))
     return tl.tensor(handle, ty)
 
 

@@ -64,8 +64,10 @@ static VectorType toTileVectorType(MemRefType memref) {
 static bool isRegisterElementwise(Operation *op) {
   return isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
              arith::MaximumFOp, arith::MinimumFOp, arith::NegFOp,
-             arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
-             arith::OrIOp, arith::XOrIOp, arith::ExtFOp, arith::TruncFOp,
+             arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
+             arith::DivUIOp, arith::RemSIOp, arith::RemUIOp, arith::AndIOp,
+             arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
+             arith::ShRSIOp, arith::ExtFOp, arith::TruncFOp,
              arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
              arith::FPToSIOp, arith::FPToUIOp, arith::UIToFPOp, arith::SelectOp,
              arith::CmpFOp, arith::CmpIOp>(op) ||
@@ -400,6 +402,31 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       VectorType regType = toRegisterType(tensor);
       VectorType tileVecType = toTileVectorType(*memref);
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+      // An indexed read is a gather: one element index per lane, so the tile is
+      // not read contiguously. The passthrough is a zero splat, which is what the
+      // AVE gather lowering accepts (anything else would need a select).
+      if (Value logicalIndex = load.getIndex()) {
+        Value indexVector = registers.lookupOrNull(logicalIndex);
+        if (!indexVector)
+          return op->emitOpError("gathers with an index that is not register-resident; "
+                                 "bring it in with tle.vload");
+        // A vector-shaped zero: the passthrough is a vector, so a scalar zero
+        // attribute would not type-check.
+        SmallVector<Attribute, 1> zeros{builder.getZeroAttr(tensor.getElementType())};
+        Value passthrough = builder.create<arith::ConstantOp>(
+            loc, DenseElementsAttr::get(regType, ArrayRef<Attribute>(zeros)));
+        // The mask is a required operand here (vector.gather has no optional
+        // mask), so pass an all-true one; the AVE lowering recognises it.
+        SmallVector<int64_t, 1> maskSizes{regType.getNumElements()};
+        Value mask = builder.create<vector::ConstantMaskOp>(
+            loc, VectorType::get({regType.getNumElements()}, builder.getI1Type()),
+            ArrayRef<int64_t>(maskSizes));
+        Value gathered = builder.create<vector::GatherOp>(
+            loc, regType, tile, ValueRange{zero}, indexVector, mask, passthrough);
+        registers.map(load.getResult(), gathered);
+        replaced.push_back(op);
+        continue;
+      }
       Value padding = builder.create<arith::ConstantOp>(
           loc, builder.getZeroAttr(tensor.getElementType()));
       SmallVector<Value> indices(memref->getRank(), zero);
