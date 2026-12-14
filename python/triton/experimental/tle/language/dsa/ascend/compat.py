@@ -124,8 +124,16 @@ def vstore(dst, value, dist=None, mask=None, _semantic=None, _generator=None):
         raise TypeError(f"tle.vstore expects a tensor value, got {type(value).__name__}")
     expected = tl.block_type(dst.dtype, list(dst.shape))
     if value.type != expected:
-        raise ValueError(f"tle.vstore value type {value.type} does not match the tile "
-                         f"{expected}; convert explicitly")
+        # The one shape exception: a scalar, i.e. the result of a whole-tile
+        # reduction, stored into a single-element tile. This is the ONEPT store
+        # and it is how a reduced value is written back.
+        lanes = 1
+        for dim in dst.shape:
+            lanes *= dim
+        scalar = not isinstance(value.type, tl.block_type) and value.type == dst.dtype
+        if not (lanes == 1 and scalar):
+            raise ValueError(f"tle.vstore value type {value.type} does not match the tile "
+                             f"{expected}; convert explicitly")
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         if not isinstance(mask, tl.tensor):

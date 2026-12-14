@@ -151,6 +151,26 @@ def kernel_masked_store(X, N):
 
 
 @triton.jit
+def kernel_reduce_max(X):
+    """A whole-tile reduction to a scalar, stored back into one lane."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.max(v, axis=0))
+
+
+@triton.jit
+def kernel_reduce_sum(X):
+    """Sums map to a different combining kind."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.sum(v, axis=0))
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -261,6 +281,25 @@ def test_lowering_masked_store():
     assert "dense<[0, 1, 2" in mlir
     assert "vector.broadcast" in mlir
     assert "arith.cmpi" in mlir
+
+
+def test_lowering_reduce_to_scalar():
+    """A reduction changes the lane count, so it is a real translation."""
+    mlir = compile_and_lower(kernel_reduce_max, {"X": "*fp32"})
+    # tl.max's outlined helper is inlined so the reduce is visible.
+    assert "tt.call" not in mlir
+    assert "vector.reduction <maxnumf>" in mlir
+    # The scalar result is broadcast into the one-lane store, which is ONEPT
+    # downstream (a one-element transfer).
+    assert "vector.broadcast" in mlir
+    assert "vector<1xf32>" in mlir
+    assert "tensor<" not in mlir
+
+
+def test_lowering_reduce_sum_kind():
+    """The combining kind comes from the reduction's combiner op."""
+    mlir = compile_and_lower(kernel_reduce_sum, {"X": "*fp32"})
+    assert "vector.reduction <add>" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

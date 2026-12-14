@@ -28,6 +28,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton {
@@ -131,6 +132,87 @@ static void markVectorFunction(scope::ScopeOp vf) {
   vf->setAttr("hivm.tcore_type",
               hivm::TCoreTypeAttr::get(ctx, hivm::TCoreType::VECTOR));
   vf->setAttr("hivm.vf_mode", hivm::VFModeAttr::get(ctx, hivm::VFMode::SIMD));
+}
+
+/// The register combining kind for a reduction's combiner op, or nothing.
+static std::optional<vector::CombiningKind> getCombiningKind(Operation *combiner) {
+  if (isa<arith::AddFOp, arith::AddIOp>(combiner))
+    return vector::CombiningKind::ADD;
+  if (isa<arith::MulFOp, arith::MulIOp>(combiner))
+    return vector::CombiningKind::MUL;
+  if (isa<arith::MaxNumFOp>(combiner))
+    return vector::CombiningKind::MAXNUMF;
+  if (isa<arith::MinNumFOp>(combiner))
+    return vector::CombiningKind::MINNUMF;
+  if (isa<arith::MaximumFOp>(combiner))
+    return vector::CombiningKind::MAXIMUMF;
+  if (isa<arith::MinimumFOp>(combiner))
+    return vector::CombiningKind::MINIMUMF;
+  if (isa<arith::MaxSIOp>(combiner))
+    return vector::CombiningKind::MAXSI;
+  if (isa<arith::MaxUIOp>(combiner))
+    return vector::CombiningKind::MAXUI;
+  if (isa<arith::MinSIOp>(combiner))
+    return vector::CombiningKind::MINSI;
+  if (isa<arith::MinUIOp>(combiner))
+    return vector::CombiningKind::MINUI;
+  if (isa<arith::AndIOp>(combiner))
+    return vector::CombiningKind::AND;
+  if (isa<arith::OrIOp>(combiner))
+    return vector::CombiningKind::OR;
+  if (isa<arith::XOrIOp>(combiner))
+    return vector::CombiningKind::XOR;
+  return std::nullopt;
+}
+
+/// Inline the calls the frontend leaves inside the region.
+///
+/// `tl.max`/`tl.sum`/... are `@triton.jit` helpers, so a reduction arrives as a
+/// call to an outlined `tt.func`, and the combining op sits inside the resulting
+/// `tt.reduce` region as a second call. MLIR's inliner does not rewrite calls
+/// inside a nested region here, so the region is inlined by hand until no call is
+/// left; the reduce is then visible.
+///
+/// The helpers are straight-line: Triton's standard library adds a second,
+/// unreachable block (`ub.poison`) after the real body, which is allowed, but a
+/// callee with real control flow is refused rather than spliced unsoundly.
+static LogicalResult inlineCallSite(triton::CallOp call) {
+  auto callee = dyn_cast_or_null<triton::FuncOp>(
+      SymbolTable::lookupNearestSymbolFrom(call, call.getCalleeAttr()));
+  if (!callee)
+    return call.emitOpError("callee is not a tt.func");
+  Region &body = callee.getBody();
+  Block &entry = body.front();
+  for (Block &block : llvm::drop_begin(body))
+    if (!block.hasNoPredecessors())
+      return call.emitOpError("cannot inline a callee with control flow");
+  auto ret = dyn_cast<triton::ReturnOp>(entry.getTerminator());
+  if (!ret || ret.getNumOperands() != call.getNumResults())
+    return call.emitOpError("callee does not return the call's results");
+
+  IRMapping mapping;
+  for (auto [argument, operand] :
+       llvm::zip(entry.getArguments(), call.getOperands()))
+    mapping.map(argument, operand);
+  OpBuilder builder(call);
+  for (Operation &op : entry.without_terminator())
+    builder.clone(op, mapping);
+  for (auto [from, to] : llvm::zip(ret.getOperands(), call.getResults()))
+    to.replaceAllUsesWith(mapping.lookupOrDefault(from));
+  call.erase();
+  return success();
+}
+
+static LogicalResult inlineCallsInScope(scope::ScopeOp vf) {
+  while (true) {
+    SmallVector<triton::CallOp> calls;
+    vf.walk([&](triton::CallOp call) { calls.push_back(call); });
+    if (calls.empty())
+      return success();
+    for (triton::CallOp call : calls)
+      if (failed(inlineCallSite(call)))
+        return failure();
+  }
 }
 
 /// A vector-store followed by a vector-load of the same buffer needs an explicit
@@ -278,11 +360,12 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
     Location loc = op->getLoc();
 
     // Ops that carry no tensor value are left alone: address arithmetic, views
-    // and scalar constants. `tile.vstore` is the one no-result op we rewrite.
+    // and scalar constants. A store has no result and a reduction produces a
+    // scalar; both are rewritten below, so they are not "left alone".
     bool hasTensorResult = llvm::any_of(op->getResultTypes(), [](Type type) {
       return isa<RankedTensorType>(type);
     });
-    if (!hasTensorResult && !isa<tile::VStoreOp>(op)) {
+    if (!hasTensorResult && !isa<tile::VStoreOp, triton::ReduceOp>(op)) {
       if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
               arith::ConstantOp, arith::IndexCastOp, arith::AddIOp,
               arith::MulIOp, arith::SubIOp, arith::DivUIOp, arith::RemUIOp>(op))
@@ -341,13 +424,24 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       auto memref = getTileType(op, tile);
       if (failed(memref))
         return failure();
-      Value value = registers.lookupOrNull(store.getValue());
-      if (!value)
-        return op->emitOpError("stores a value that is not register-resident; "
-                               "bring it in with tle.vload");
+      Value logical = store.getValue();
+      Value value = registers.lookupOrNull(logical);
+      if (!value) {
+        // A scalar that was never inside the region (a kernel argument) is fine;
+        // anything tensor-shaped must have come through tle.vload.
+        if (isa<RankedTensorType>(logical.getType()))
+          return op->emitOpError("stores a value that is not register-resident; "
+                                 "bring it in with tle.vload");
+        value = logical;
+      }
       VectorType tileVecType = toTileVectorType(*memref);
-      if (value.getType() != tileVecType)
+      if (!isa<VectorType>(value.getType())) {
+        // A scalar into a one-element tile: the ONEPT store, and how a reduced
+        // value is written back.
+        value = builder.create<vector::BroadcastOp>(loc, tileVecType, value);
+      } else if (value.getType() != tileVecType) {
         value = builder.create<vector::ShapeCastOp>(loc, tileVecType, value);
+      }
       // An optional mask writes the active lanes only: this is where a tail is
       // stored. It is a real operand of the transfer, not a select, so the
       // inactive lanes leave the buffer untouched.
@@ -428,6 +522,30 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       continue;
     }
 
+    // A whole-register reduction to a scalar. The lane count changes, so this is
+    // a real translation rather than a retype.
+    if (auto reduce = dyn_cast<triton::ReduceOp>(op)) {
+      if (reduce->getNumOperands() != 1 || reduce->getNumResults() != 1)
+        return op->emitOpError("only a single-operand, single-result reduction is "
+                               "supported");
+      Value input = registers.lookupOrNull(reduce->getOperand(0));
+      if (!input)
+        return op->emitOpError("reduces a tensor that is not register-resident; "
+                               "bring it in with tle.vload");
+      auto vectorType = dyn_cast<VectorType>(input.getType());
+      if (!vectorType || vectorType.getRank() != 1 || reduce.getAxis() != 0)
+        return op->emitOpError("only a full reduction of a rank-one register is "
+                               "supported");
+      auto combining = getCombiningKind(reduce.getSingleCombiner());
+      if (!combining)
+        return op->emitOpError("unsupported reduction; expected add/mul/max/min/"
+                               "and/or/xor");
+      Value reduced = builder.create<vector::ReductionOp>(loc, *combining, input);
+      registers.map(reduce->getResult(0), reduced);
+      replaced.push_back(op);
+      continue;
+    }
+
     if (!isRegisterElementwise(op))
       return op->emitOpError("unsupported operation in a SIMD scope");
 
@@ -499,6 +617,8 @@ static LogicalResult lowerScope(scope::ScopeOp vf) {
   if (vf.getNumResults() != 0)
     return vf.emitError("a SIMD scope cannot yield values; "
                         "write them out with tle.vstore");
+  if (failed(inlineCallsInScope(vf)))
+    return failure();
   if (failed(lowerBody(vf)))
     return failure();
   markVectorFunction(vf);
