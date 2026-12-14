@@ -93,6 +93,59 @@ def kernel_scope_disable_auto_sync(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr
         tl.store(out_ptr + i, result, mask=i < n)
 
 
+@triton.jit
+def kernel_scope_cube_attr(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    """Test the attribute spelling: with al.scope.cube()."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    with al.scope.cube():
+        x = tl.load(x_ptr + i, mask=i < n)
+        y = tl.load(y_ptr + i, mask=i < n)
+        result = x + y
+        tl.store(out_ptr + i, result, mask=i < n)
+
+
+@triton.jit
+def kernel_scope_vector_attr(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    """Test the attribute spelling: with al.scope.vector()."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    with al.scope.vector():
+        x = tl.load(x_ptr + i, mask=i < n)
+        y = tl.load(y_ptr + i, mask=i < n)
+        result = x + y
+        tl.store(out_ptr + i, result, mask=i < n)
+
+
+@triton.jit
+def kernel_scope_vector_attr_extra_attr(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    """The attribute spelling composes with the other scope attributes."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    with al.scope.vector(disable_auto_sync=True):
+        x = tl.load(x_ptr + i, mask=i < n)
+        y = tl.load(y_ptr + i, mask=i < n)
+        result = x + y
+        tl.store(out_ptr + i, result, mask=i < n)
+
+
+@triton.jit
+def kernel_scope_positional_vector(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    """Compatibility alias: with al.scope("vector")."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    with al.scope("vector"):
+        x = tl.load(x_ptr + i, mask=i < n)
+        y = tl.load(y_ptr + i, mask=i < n)
+        result = x + y
+        tl.store(out_ptr + i, result, mask=i < n)
+
+
+@triton.jit
+def kernel_scope_attr_conflict(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    """Contradictory spellings must be rejected."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    with al.scope.cube(core_mode="vector"):
+        x = tl.load(x_ptr + i, mask=i < n)
+        tl.store(out_ptr + i, x, mask=i < n)
+
+
 # ============== Pytest tests ==============
 
 
@@ -139,6 +192,48 @@ def test_scope_disable_auto_sync():
     assert "scope.scope" in mlir
     # Check for disable auto sync attribute
     assert "hivm.disable_auto_sync" in mlir
+
+
+SCOPE_SIG = {"x_ptr": "*fp32", "y_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"}
+
+
+@pytest.mark.parametrize(
+    "kernel, expected",
+    [
+        (kernel_scope_cube_attr, "CUBE"),
+        (kernel_scope_vector_attr, "VECTOR"),
+        (kernel_scope_vector_attr_extra_attr, "VECTOR"),
+        (kernel_scope_positional_vector, "VECTOR"),
+    ],
+)
+def test_scope_attribute_spelling(kernel, expected):
+    """`scope.cube()` / `scope.vector()` match the keyword form's IR."""
+    mlir = compile_kernel(kernel, SCOPE_SIG, {"BLOCK": 256})
+    assert "scope.scope" in mlir
+    assert expected in mlir.upper()
+
+
+def test_scope_attribute_spelling_matches_keyword_form():
+    """The attribute spelling must produce the same core-type attribute."""
+    attr_mlir = compile_kernel(kernel_scope_vector_attr, SCOPE_SIG, {"BLOCK": 256})
+    keyword_mlir = compile_kernel(kernel_scope_vector, SCOPE_SIG, {"BLOCK": 256})
+    marker = "hivm.tcore_type = #hivm.tcore_type<VECTOR>"
+    assert marker in attr_mlir
+    assert marker in keyword_mlir
+
+
+def test_scope_attribute_spelling_extra_attr():
+    """`scope.vector(disable_auto_sync=True)` keeps the other attributes."""
+    mlir = compile_kernel(kernel_scope_vector_attr_extra_attr, SCOPE_SIG, {"BLOCK": 256})
+    assert "hivm.disable_auto_sync" in mlir
+    assert "VECTOR" in mlir.upper()
+
+
+def test_scope_attribute_spelling_conflict_rejected():
+    """`scope.cube(core_mode="vector")` is contradictory and must not compile."""
+    with pytest.raises(ValueError, match="conflicting scope modes"):
+        compile_kernel(kernel_scope_attr_conflict, {"x_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
+                       {"BLOCK": 256})
 
 
 # ============== Main for manual testing ==============
