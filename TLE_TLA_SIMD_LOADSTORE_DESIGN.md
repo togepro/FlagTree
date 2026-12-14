@@ -605,8 +605,12 @@ Three things that only show up once it runs on real IR, worth knowing before tou
 * **Whitelist**: `arith` elementwise plus exactly the `math.*` ops `ArithToHIVMAVE` lowers
   (`sqrt`, `rsqrt`, `exp`, `log`, `absf`, `absi`, `round`, `fma`). A wider list would only move
   the failure downstream.
-* **M1 limits** are diagnostics, not silent gaps: rank-one tiles only (rank-2 arrives with the
-  strided-store work) and no `tt.reduce`/`tt.interleave` yet.
+* A **masked store** is a real operand of the `transfer_write`, not a select, so inactive lanes
+  leave the buffer untouched. Masking in practice needs `tt.make_range` (a lane index vector —
+  the identity form is what `ArithToHIVMAVE` folds into the hardware index generator) and
+  `tt.splat` (`vector.broadcast`), so both are supported.
+* **M1 limits** are diagnostics, not silent gaps: `tt.reduce`/`tt.interleave`/`tt.split` are not
+  lowered yet.
 
 ### 4.4 Stage 5 — `TileSimdSelect` (fusion, cost-driven)
 
@@ -795,7 +799,7 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
 | M | Content | Exit criteria |
 |---|---|---|
 | **M0** (have) | `simd-zsm`: `tile.vload/vstore` → hand-whitelisted AVE rewrite, f32/64 only | `add_mul_bf16` numeric pass on 950 |
-| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **mostly done**: ODS/verifier ✅, frontend parameters ✅, the rewrite + membar ✅, `math.*` ✅, register loop-carried values ✅, `add_mul_bf16` produces the six ops ✅ (24 tests). Remaining: rank-2 tiles, `tt.reduce`/`tt.interleave`, masked store. |
+| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **done except reductions**: ODS/verifier ✅, parameters ✅, the rewrite + membar ✅, `math.*` ✅, register loop-carried values ✅, rank-N tiles ✅ (including the strided store's preconditions), masked store ✅, `tt.make_range`/`tt.splat` ✅, `add_mul_bf16` → six ops ✅ (27 tests). Remaining: `tt.reduce`/`tt.interleave`/`tt.split`. |
 | **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via synthesized index; vsstb/ONEPT/vscatter (just emit the strided / 1-element / VL1-masked form); DINTLV fusion; membar insertion | the 4 fp4/norm/rope/vsstb kernel idioms pass |
 | **M3** | cost model (§3) for the non-dominant choices; spill model deferred | benchmark parity with TLA on the 4 `tla_ut/vector/*` kernels |
 | **M4** | i64, `elem=` reinterpret, US/DS/SPLT/BDINTLV (probe first) | optional |
