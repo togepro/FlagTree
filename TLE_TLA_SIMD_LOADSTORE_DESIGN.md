@@ -799,9 +799,9 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
 | M | Content | Exit criteria |
 |---|---|---|
 | **M0** (have) | `simd-zsm`: `tile.vload/vstore` → hand-whitelisted AVE rewrite, f32/64 only | `add_mul_bf16` numeric pass on 950 |
-| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **done except reductions**: ODS/verifier ✅, parameters ✅, the rewrite + membar ✅, `math.*` ✅, register loop-carried values ✅, rank-N tiles ✅ (including the strided store's preconditions), masked store ✅, `tt.make_range`/`tt.splat` ✅, `add_mul_bf16` → six ops ✅ (27 tests). Remaining: `tt.reduce`/`tt.interleave`/`tt.split`. |
-| **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via synthesized index; vsstb/ONEPT/vscatter (just emit the strided / 1-element / VL1-masked form); DINTLV fusion; membar insertion | the 4 fp4/norm/rope/vsstb kernel idioms pass |
-| **M3** | cost model (§3) for the non-dominant choices; spill model deferred | benchmark parity with TLA on the 4 `tla_ut/vector/*` kernels |
+| **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **done**: ODS/verifier, parameters, the rewrite + membar, `math.*`, register loop-carried values, rank-N tiles, masked store, `tt.make_range`/`tt.splat`, `tt.reduce`, `tt.join`/`tt.split`, and `add_mul_bf16` → six ops. |
+| **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via index; vsstb/ONEPT/vscatter; DINTLV fusion; membar insertion | **partial**: gather ✅, masked store ✅, ONEPT ✅ (scalar store), vsstb preconditions ✅ (rank-N strided store), membar ✅. Owed: predicate tiles, DINTLV fusion, scatter (§7.2). |
+| **M3** | cost model (§3) for the non-dominant choices; spill model deferred | **blocked on hardware**: the selection mechanisms are in place (dist hint, escape hatches, structural dominance rules) but the table needs the six §3.5 measurements; parity cannot be checked without a 950DT. See §7.3. |
 | **M4** | i64, `elem=` reinterpret, US/DS/SPLT/BDINTLV (probe first) | optional |
 
 Acceptance split (R18): this host builds but cannot run kernels, so an M1 step is "done" when
@@ -868,7 +868,7 @@ anything marked **deferred** is explicitly out of scope until noted.
 | R4 | Tiles larger than one VL | **Rejected** in M1 (no auto-unroll). **M1** |
 | R5 | Pass ownership | ODS + verifier in **flir**; `TileSimdLegalize` in **flagtree** (`third_party/ascend/lib/CommonIRToHIVM/SimdScope.cpp`). **Revised**: the pass has to recognise a `hivm.vf_mode` attribute and insert `ave.hir.membar`, so it cannot live in a target-neutral repo. **M1, implemented** |
 | R6 | Predicate tiles | `!tile.buf<[L], i1, UB>` = bit-packed, LSB-first, `L=256/128/64 → pb8/pb16/pb32`; only `tile.vload/vstore` may touch them. **M1** (type) / M2 (codegen) |
-| R7 | Semantic `dist` values | `dist` stays in the API. Only `ONEPT_*` and `PK4_B32` (quarter-pack) are *semantic*; everything else is a hint. **M1** |
+| R7 | Semantic `dist` values | `dist` stays in the API and is now honoured: a hint builds the AVE op directly with that pattern, bypassing the classifier (§4.3). **implemented** |
 | R8 | Alignment provability | Static constants **and** affine reasoning over loop IVs (modulo the 32 B requirement). `tle.assume_aligned` as a later escape hatch. **M1** |
 | R9 | Scope spelling | `tle.scope.simd()` is the documented form. **All three modes emit the same op** — a plain `scope.scope` — distinguished by attributes: `cube`/`vector` by `hivm.tcore_type`, `simd` by `hivm.tcore_type=VECTOR` **plus** `hivm.vf_mode=SIMD`. `tle.scope("simd"|"cube"|"vector")` and `tle.scope(core_mode=...)` remain working aliases; contradictions are rejected. **M1, implemented** |
 | R10 | Primitive names | `tle.vload` / `tle.vstore`, unchanged. One doc line distinguishes them from `tle.load`/`tle.dsa.copy` (GM↔UB) — these are UB↔register. **M1** |
@@ -912,6 +912,65 @@ two rejection cases.
 
 The `tile.simd_scope` / `tile.simd_yield` ODS entries in flir are now unused (nothing emits
 them, and the builder bindings are gone); delete them in the flir repo when convenient.
+
+---
+
+## 7. Status and handover
+
+### 7.1 What is implemented
+
+| Area | State |
+|---|---|
+| Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes |
+| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather index, scalar (ONEPT) store, masked store |
+| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register iter_args, masked store → masked `transfer_write`, `VST_VLD` barrier insertion |
+| Tests | 33 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+
+### 7.2 What M2 still owes
+
+* **Predicate tiles (`pld`/`pst`).** The type side is ready (`!tile.buf<[L], i1, UB>`
+  is expressible and the verifier accepts it), but the lowering needs the AVE predicate
+  *density* (`functionType = pb8/pb16/pb32`) and a predicate byte view of the buffer, neither of
+  which the vector dialect can carry. The `dist`-hint path (which builds `ave.hir.*` directly)
+  is the template; `tla_builder.cc::create_simd_pld` / `predicateByteView` is the reference.
+* **Fused `DINTLV` load.** `split(reshape(vload))` already lowers correctly as
+  `transfer_read` + `vector.deinterleave` (two instructions). Fusing it into the two-result
+  `ave.hir.vload <DINTLV_*>` saves one instruction and needs provenance tracking in the pass
+  (map register value → originating `tile.vload`, check single use, erase the first form). It is
+  an optimisation, not a correctness gap — P5's canonical form is the unfused one.
+* **Element scatter through `index`.** `vector.scatter`'s AVE pattern is a `return failure()`
+  stub, so a scatter must be emitted as `ave.hir.vscatter` directly. Strided stores already
+  cover the real cases (§4.4d), which is why R11 keeps this deferred.
+
+### 7.3 M3: what the cost model actually is here
+
+The milestone as written asks for selection plus benchmark parity with TLA. The parity half
+cannot be done without a 950DT (R18). What the work established about the selection half:
+
+* **Distribution selection is not TLE's decision.** The `dist` that a load or store ends up
+  with is chosen by `analyze-vector-layout` + `ave-normalize-ops` from the SSA chain's layout
+  constraints. It is a constraint solver over the whole region, not a per-op cost comparison —
+  a better model than anything local we could write, and the reason §2.4 can claim 13 of 16
+  cases for free. TLE's job is to keep the tensor semantics that let it work (P1, P5).
+* **What TLE still chooses** is small and mostly dominance, not cost: which form to emit at a
+  boundary (`transfer_read` vs `gather` vs `ave.hir.vload` when hinted), and whether a construct
+  is legal at all. Every one of those is decided structurally today (§3.2's M1 rules).
+* **So the honest M3 deliverable in this environment** is: the mechanisms are in place (dist
+  hint, escape hatches, diagnostics), the *table* is not populated, and populating it needs the
+  six measurements of §3.5. Until then `-tle-simd-select=first-legal` and the structural rules
+  are the reference behaviour, and a wrong table could only have made code slower — which is
+  exactly the invariant §3.3 asked for.
+
+### 7.4 The one risk that must not ship silently
+
+**A sub-register tile load reads a whole 256-byte register.** `HIVMLoadOpLowering` coerces the
+result vector to `VL_BITS / elemBits` lanes, so a 32-lane `f32` tile still issues
+`vldsx1.v64f32`. The tile base therefore needs one register of readable storage behind it
+(rule V4b, §1.3 rule 5). The pass does not enforce this: it cannot prove it for a dynamic
+subview offset, and TLA's own kernels rely on padded buffers. Any kernel that puts a
+sub-register tile within 256 bytes of the end of its UB allocation over-reads. The fix, when it
+is worth doing, is a pass option that rejects a sub-register tile whose *root* allocation is
+shorter than one register.
 
 ---
 
