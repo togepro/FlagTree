@@ -26,6 +26,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
@@ -126,6 +127,115 @@ static bool hasContiguousLayout(MemRefType type, int64_t *offsetOut = nullptr,
   return true;
 }
 
+/// Compute a tile's static element offset from its root buffer by following
+/// memref subview/cast chains. Returns nullopt when any offset or non-unit
+/// stride is dynamic.
+static std::optional<int64_t> getStaticElementOffset(Value memref) {
+  int64_t total = 0;
+  Value current = memref;
+  while (Operation *def = current.getDefiningOp()) {
+    if (auto subview = dyn_cast<memref::SubViewOp>(def)) {
+      auto sourceType = dyn_cast<MemRefType>(subview.getSource().getType());
+      if (!sourceType)
+        return std::nullopt;
+      SmallVector<int64_t> sourceStrides;
+      int64_t sourceOffset = 0;
+      if (failed(sourceType.getStridesAndOffset(sourceStrides, sourceOffset)))
+        return std::nullopt;
+      auto offsets = subview.getMixedOffsets();
+      if (offsets.size() != sourceStrides.size())
+        return std::nullopt;
+      for (auto [ofr, stride] : llvm::zip(offsets, sourceStrides)) {
+        if (ShapedType::isDynamic(stride))
+          return std::nullopt;
+        auto constant = getConstantIntValue(ofr);
+        if (!constant)
+          return std::nullopt;
+        total += *constant * stride;
+      }
+      current = subview.getSource();
+      continue;
+    }
+    if (auto cast = dyn_cast<memref::CastOp>(def)) {
+      current = cast.getSource();
+      continue;
+    }
+    break;
+  }
+  auto rootType = dyn_cast<MemRefType>(current.getType());
+  if (!rootType)
+    return std::nullopt;
+  SmallVector<int64_t> rootStrides;
+  int64_t rootOffset = 0;
+  if (failed(rootType.getStridesAndOffset(rootStrides, rootOffset)) ||
+      ShapedType::isDynamic(rootOffset))
+    return std::nullopt;
+  return total + rootOffset;
+}
+
+/// Rule V4: the UB tile base must be 32-byte aligned and every non-unit stride
+/// must be a multiple of the 32-byte hardware block. Check static layout/offset
+/// information when it is provable; a dynamic tile offset remains the documented
+/// contract (like V4b).
+static LogicalResult checkTileAlignment(Operation *op, Value tile,
+                                        MemRefType tileType) {
+  constexpr int64_t kBlockBits = 32 * 8;
+  int64_t elemBits = tileType.getElementTypeBitWidth();
+  SmallVector<int64_t> strides;
+  int64_t layoutOffset = 0;
+  if (failed(tileType.getStridesAndOffset(strides, layoutOffset)))
+    return op->emitOpError()
+           << "cannot verify 32-byte tile alignment: layout is not strided "
+              "(rule V4)";
+  for (auto [dim, stride] : llvm::enumerate(strides)) {
+    if (tileType.getDimSize(dim) == 1 || stride == 1)
+      continue;
+    if (ShapedType::isDynamic(stride))
+      return op->emitOpError()
+             << "non-unit tile stride is dynamic; 32-byte alignment cannot be "
+                "proven (rule V4)";
+    if ((stride * elemBits) % kBlockBits != 0)
+      return op->emitOpError()
+             << "tile stride " << stride << " elements ("
+             << (stride * elemBits)
+             << " bits) is not a multiple of 32 bytes (rule V4)";
+  }
+  int64_t offsetElems = 0;
+  if (!ShapedType::isDynamic(layoutOffset)) {
+    offsetElems = layoutOffset;
+  } else if (auto staticOffset = getStaticElementOffset(tile)) {
+    offsetElems = *staticOffset;
+  } else {
+    return success();
+  }
+  int64_t offsetBits = offsetElems * elemBits;
+  if (offsetElems < 0 || offsetBits % kBlockBits != 0)
+    return op->emitOpError()
+           << "tile base offset " << offsetElems << " elements (" << offsetBits
+           << " bits) is not 32-byte aligned (rule V4); pad the UB buffer or "
+              "shift the subview";
+  return success();
+}
+
+/// Load distributions the direct hint path knows how to emit and validate.
+static bool isSupportedLoadHint(StringRef dist) {
+  if (dist == "NORM" || dist == "BLK")
+    return true;
+  if (dist.starts_with("BRC_"))
+    return true;
+  if (dist == "E2B_B16" || dist == "E2B_B32")
+    return true;
+  return dist == "UNPK_B8" || dist == "UNPK_B16" || dist == "UNPK_B32" ||
+         dist == "UNPK4_B8";
+}
+
+/// Store distributions the direct hint path knows how to emit and validate.
+/// PK/INTLV/MRG patterns need layout normalization and are only produced by
+/// the plain-store classifier path.
+static bool isSupportedStoreHint(StringRef dist) {
+  return dist.starts_with("NORM_B") || dist.starts_with("ONEPT_B");
+}
+
 /// Parse the element-width suffix of a distribution name (`_B8`, `_B16`,
 /// `_B32`, `_B64`). Distributions without a width suffix return nullopt.
 static std::optional<int64_t> distElementBits(StringRef dist) {
@@ -157,6 +267,11 @@ static LogicalResult verifyLoadDistHint(Operation *op, MemRefType tileType,
            << "dist hint '" << dist << "' is a two-register deinterleaving "
               "load and is not supported by the single-result hint path; use "
               "NORM plus tl.split instead";
+  if (!isSupportedLoadHint(dist))
+    return op->emitOpError()
+           << "dist hint '" << dist
+           << "' is not supported by TLE's direct hint path; supported load "
+              "hints are NORM, BRC_*, E2B_B16/B32, BLK, and UNPK_*";
   int64_t elemBits = tileType.getElementTypeBitWidth();
   if (auto bits = distElementBits(dist))
     if (*bits != elemBits)
@@ -167,6 +282,19 @@ static LogicalResult verifyLoadDistHint(Operation *op, MemRefType tileType,
   if (dist.starts_with("BRC_") && tileType.getNumElements() != 1)
     return op->emitOpError()
            << "dist hint '" << dist << "' requires a one-element tile";
+  if (dist == "BLK" || dist.starts_with("E2B_")) {
+    if (elemBits <= 0 || (32 * 8) % elemBits != 0)
+      return op->emitOpError()
+             << "dist hint '" << dist
+             << "' requires an element width dividing a 32-byte block";
+    int64_t blockElements = (32 * 8) / elemBits;
+    int64_t totalElements = tileType.getNumElements();
+    if (totalElements % blockElements != 0 ||
+        totalElements / blockElements > 8)
+      return op->emitOpError()
+             << "dist hint '" << dist
+             << "' requires a whole number of 32-byte blocks (at most 8)";
+  }
   return success();
 }
 
@@ -174,6 +302,11 @@ static LogicalResult verifyLoadDistHint(Operation *op, MemRefType tileType,
 /// one-element store, and the direct AVE store path is contiguous only.
 static LogicalResult verifyStoreDistHint(Operation *op, MemRefType tileType,
                                          StringRef dist) {
+  if (!isSupportedStoreHint(dist))
+    return op->emitOpError()
+           << "dist hint '" << dist
+           << "' is not supported by TLE's direct hint path; supported store "
+              "hints are NORM_B* and ONEPT_B*";
   int64_t elemBits = tileType.getElementTypeBitWidth();
   if (auto bits = distElementBits(dist))
     if (*bits != elemBits)
@@ -286,6 +419,8 @@ static FailureOr<MemRefType> getTileType(Operation *op, Value tile) {
                       << "holds " << kVectorRegisterBits;
     return failure();
   }
+  if (failed(checkTileAlignment(op, tile, memref)))
+    return failure();
   return memref;
 }
 
@@ -696,10 +831,32 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         if (memref->getRank() != 1)
           return op->emitOpError(
               "indexed load (gather) requires a rank-1 tile; flatten the view first");
+        if (!hasContiguousLayout(*memref))
+          return op->emitOpError(
+              "indexed load (gather) on a strided tile is not supported; use a "
+              "contiguous tile instead");
+        int64_t elemBits = memref->getElementTypeBitWidth();
+        if (elemBits != 16 && elemBits != 32)
+          return op->emitOpError(
+              "gather supports 16- and 32-bit element types only");
+        if (memref->getNumElements() * elemBits != kVectorRegisterBits)
+          return op->emitOpError(
+              "gather requires a full-register tile; sub-register gathers are "
+              "not supported yet");
         Value indexVector = registers.lookupOrNull(logicalIndex);
         if (!indexVector)
           return op->emitOpError("gathers with an index that is not register-resident; "
                                  "bring it in with tle.vload");
+        int64_t expectedIndexBits = elemBits == 16 ? 16 : 32;
+        auto indexVecType = dyn_cast<VectorType>(indexVector.getType());
+        if (!indexVecType || indexVecType.getRank() != 1 ||
+            indexVecType.getElementTypeBitWidth() != expectedIndexBits ||
+            indexVecType.getNumElements() != regType.getNumElements() ||
+            indexVecType.getNumElements() * expectedIndexBits !=
+                kVectorRegisterBits)
+          return op->emitOpError()
+                 << "gather requires a full-register i" << expectedIndexBits
+                 << " index vector matching the tile lanes";
         // A vector-shaped zero: the passthrough is a vector, so a scalar zero
         // attribute would not type-check.
         SmallVector<Attribute, 1> zeros{builder.getZeroAttr(tensor.getElementType())};
@@ -810,6 +967,10 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         if (memref->getRank() != 1)
           return op->emitOpError(
               "indexed store (scatter) requires a rank-1 tile; flatten the view first");
+        if (!hasContiguousLayout(*memref))
+          return op->emitOpError(
+              "indexed store (scatter) on a strided tile is not supported; use a "
+              "contiguous tile instead");
         Value indexVector = registers.lookupOrNull(logicalIndex);
         if (!indexVector)
           return op->emitOpError("scatters with an index that is not register-resident; "

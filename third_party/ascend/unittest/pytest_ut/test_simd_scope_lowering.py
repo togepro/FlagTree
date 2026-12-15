@@ -128,7 +128,7 @@ def kernel_strided_store(X):
     dst = tle.dsa.alloc((16, 64), tl.float8e5, tle.dsa.ascend.UB)
     with tle.scope.simd():
         v = tle.vload(src)
-        out = tle.dsa.subview(dst, (0, 8), (8, 32), (1, 1))
+        out = tle.dsa.subview(dst, (0, 0), (8, 32), (1, 1))
         tle.vstore(out, v)
 
 
@@ -407,10 +407,12 @@ def kernel_index_and_dist_store(X):
 
 @triton.jit
 def kernel_strided_load(X):
-    src = tle.dsa.alloc((8, 16), tl.float32, tle.dsa.ascend.UB)
+    src = tle.dsa.alloc((8, 64), tl.float32, tle.dsa.ascend.UB)
     dst = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
     with tle.scope.simd():
-        t = tle.dsa.subview(src, (0, 0), (8, 8), (1, 2))
+        # Stride 8 elements = 32 bytes, so V4 alignment passes and the
+        # non-contiguous load diagnostic is exercised.
+        t = tle.dsa.subview(src, (0, 0), (8, 8), (1, 8))
         v = tle.vload(t)
         tle.vstore(dst, v)
 
@@ -516,6 +518,82 @@ def kernel_ontept_scalar(X):
         v = tle.vload(x)
         s = tl.max(v, axis=0)
         tle.vstore(o, s, dist="ONEPT_B32")
+
+
+
+@triton.jit
+def kernel_v4_misaligned_offset(X):
+    """A static subview offset that breaks 32-byte base alignment is rejected."""
+    src = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (1, ), (64, ), (1, ))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_v4_aligned_offset(X):
+    """An 8-element f32 offset is 32-byte aligned and remains legal."""
+    src = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (8, ), (64, ), (1, ))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_v4_bad_stride(X):
+    """A non-unit stride not a multiple of the 32-byte block is rejected."""
+    src = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (0, ), (64, ), (2, ))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_strided_gather(X):
+    """Gather on a rank-1 strided subview cannot use linear index offsets."""
+    src = tle.dsa.alloc((512, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (0, ), (64, ), (8, ))
+        idx = tl.arange(0, 64)
+        v = tle.vload(t, idx)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_strided_scatter(X):
+    """Scatter on a rank-1 strided subview cannot use linear index offsets."""
+    src = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((512, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(src)
+        out = tle.dsa.subview(dst, (0, ), (64, ), (8, ))
+        idx = tl.arange(0, 64)
+        tle.vstore(out, v, idx)
+
+
+@triton.jit
+def kernel_dist_unsupported_store(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, dist="PK_B32")
+
+
+@triton.jit
+def kernel_dist_bad_block_shape(X):
+    x = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, dist="BLK")
+        tle.vstore(o, v)
 
 
 @triton.jit
@@ -871,6 +949,49 @@ def test_lowering_ontept_scalar_store():
     mlir = compile_and_lower(kernel_ontept_scalar, {"X": "*fp32"})
     assert "ave.hir.masked_store <ONEPT_B32>" in mlir
     assert "vector<1xf32>" in mlir
+
+
+
+def test_lowering_rejects_v4_misaligned_offset(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_v4_misaligned_offset, {"X": "*fp32"})
+    err = capfd.readouterr().err
+    assert "not 32-byte aligned (rule V4)" in err
+
+
+def test_lowering_accepts_v4_aligned_offset():
+    mlir = compile_and_lower(kernel_v4_aligned_offset, {"X": "*fp32"})
+    assert "vector.transfer_read" in mlir
+
+
+def test_lowering_rejects_v4_bad_stride(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_v4_bad_stride, {"X": "*fp32"})
+    assert "not a multiple of 32 bytes (rule V4)" in capfd.readouterr().err
+
+
+def test_lowering_rejects_strided_gather(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_strided_gather, {"X": "*fp32"})
+    assert "indexed load (gather) on a strided tile" in capfd.readouterr().err
+
+
+def test_lowering_rejects_strided_scatter(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_strided_scatter, {"X": "*fp32"})
+    assert "indexed store (scatter) on a strided tile" in capfd.readouterr().err
+
+
+def test_lowering_rejects_unsupported_dist_hint(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_dist_unsupported_store, {"X": "*fp32"})
+    assert "not supported by TLE's direct hint path" in capfd.readouterr().err
+
+
+def test_lowering_rejects_bad_block_hint_shape(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_dist_bad_block_shape, {"X": "*fp32"})
+    assert "whole number of 32-byte blocks" in capfd.readouterr().err
 
 
 def test_lowering_rejects_unsupported_ops():

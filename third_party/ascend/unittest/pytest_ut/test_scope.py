@@ -247,6 +247,41 @@ def kernel_scope_simd_f16_scatter(X, O):
         tle.vstore(o, v, tl.arange(0, 128).to(tl.int16))
 
 
+
+@triton.jit
+def kernel_scope_core_mode_simd(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope(core_mode="simd"):
+        pass
+
+
+@triton.jit
+def kernel_scope_simd_scalar_mask(X, O):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x)
+        s = tl.sum(v, axis=0)
+        tle.vstore(o, s, mask=tl.arange(0, 1) < 1)
+
+
+@triton.jit
+def kernel_scope_simd_subvl_gather(X, O):
+    x = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x, tl.arange(0, 32))
+        tle.vstore(o, v)
+
+
+@triton.jit
+def kernel_scope_simd_i8_gather(X, O):
+    x = tle.dsa.alloc((256, ), tl.int8, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((256, ), tl.int8, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x, tl.arange(0, 256))
+        tle.vstore(o, v)
+
+
 @triton.jit
 def kernel_scope_simd_vload(X, O, N: tl.constexpr):
     """The M1 shape: tile.vload -> tensor ops -> tile.vstore inside one scope.scope."""
@@ -468,6 +503,30 @@ def test_scope_simd_dintlv_hint_rejected(capfd):
 )
 def test_scope_simd_vstore_index_validation(kernel, match):
     """vstore index validation agrees between frontend, verifier and lowering."""
+    with pytest.raises((ValueError, CompilationError, RuntimeError), match=match):
+        compile_kernel(kernel, {"X": "*fp32", "O": "*fp32"}, {})
+
+
+
+def test_scope_core_mode_simd_rejected():
+    with pytest.raises((CompilationError, ValueError), match="scope kind, not a core mode"):
+        compile_kernel(kernel_scope_core_mode_simd, {"x_ptr": "*fp32", "n": "i32"},
+                       {"BLOCK": 256})
+
+
+def test_scope_simd_scalar_mask_rejected():
+    with pytest.raises((ValueError, CompilationError), match="takes no mask"):
+        compile_kernel(kernel_scope_simd_scalar_mask, {"X": "*fp32", "O": "*fp32"}, {})
+
+
+@pytest.mark.parametrize(
+    "kernel, match",
+    [
+        (kernel_scope_simd_subvl_gather, "requires a full-register tile"),
+        (kernel_scope_simd_i8_gather, "supports 16- and 32-bit element types only"),
+    ],
+)
+def test_scope_simd_gather_constraints(kernel, match):
     with pytest.raises((ValueError, CompilationError, RuntimeError), match=match):
         compile_kernel(kernel, {"X": "*fp32", "O": "*fp32"}, {})
 

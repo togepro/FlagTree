@@ -112,11 +112,17 @@ def vload(src, index=None, dist=None, _semantic=None, _generator=None):
         if len(src.shape) != 1:
             raise ValueError("tle.vload with index requires a rank-1 tile; "
                              "flatten the view first")
+        if src.dtype.primitive_bitwidth not in (16, 32):
+            raise ValueError("tle.vload with index supports 16- and 32-bit "
+                             "element types only")
         if not isinstance(index, tl.tensor):
             raise TypeError(f"tle.vload index must be a tensor, got {type(index).__name__}")
         lanes = 1
         for dim in src.shape:
             lanes *= dim
+        if lanes * src.dtype.primitive_bitwidth != VL_BITS:
+            raise ValueError("tle.vload with index requires a full-register tile; "
+                             "sub-register gathers are not supported yet")
         wanted_bits = 16 if src.dtype.primitive_bitwidth == 16 else 32
         wanted = tl.block_type(tl.int16 if wanted_bits == 16 else tl.int32, [lanes])
         if index.type != wanted:
@@ -161,6 +167,9 @@ def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _genera
     if mask is not None:
         if not isinstance(mask, tl.tensor):
             raise TypeError(f"tle.vstore mask must be a tensor, got {type(mask).__name__}")
+        if not isinstance(value.type, tl.block_type):
+            raise ValueError("tle.vstore with mask requires a tensor value; "
+                             "a scalar store takes no mask")
         wanted = tl.block_type(tl.int1, list(dst.shape))
         if mask.type != wanted:
             raise ValueError(f"tle.vstore mask type {mask.type} does not match the tile "

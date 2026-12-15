@@ -110,9 +110,13 @@ def _resolve_scope_mode(context_expr):
             raise ValueError("scope() does not accept **kwargs")
         if keyword.arg == "core_mode":
             if not (isinstance(keyword.value, ast.Constant)
-                    and isinstance(keyword.value.value, str)
-                    and keyword.value.value in _SCOPE_MODE_NAMES):
-                raise ValueError("core_mode must be one of 'cube', 'vector', 'simd'")
+                    and isinstance(keyword.value.value, str)):
+                raise ValueError("core_mode must be one of 'cube' or 'vector'")
+            if keyword.value.value == "simd":
+                raise ValueError("'simd' is a scope kind, not a core mode; use "
+                                 "tle.scope.simd() or tle.scope('simd')")
+            if keyword.value.value not in ("cube", "vector"):
+                raise ValueError("core_mode must be one of 'cube' or 'vector'")
             declared.append(keyword.value.value)
     if len(set(declared)) > 1:
         raise ValueError(f"conflicting scope modes: {' vs '.join(declared)}")
