@@ -800,7 +800,7 @@ vs 8 `masked_store`s. This is the single biggest win in the fp4 kernel.
 |---|---|---|
 | **M0** (have) | `simd-zsm`: `tile.vload/vstore` → hand-whitelisted AVE rewrite, f32/64 only | `add_mul_bf16` numeric pass on 950 |
 | **M1** | ODS + verifier V1–V8; `TileSimdLegalize` (residency, whitelist, flatten, mask synthesis); lower to vector ops; **no cost model**; reuse AVE pipeline; assert 6-instruction IR for `add_mul_bf16` | **done**: ODS/verifier, parameters, the rewrite + membar, `math.*`, register loop-carried values, rank-N tiles, masked store, `tt.make_range`/`tt.splat`, `tt.reduce`, `tt.join`/`tt.split`, and `add_mul_bf16` → six ops. |
-| **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via index; vsstb/ONEPT/vscatter; DINTLV fusion; membar insertion | **partial**: gather ✅, masked store ✅, ONEPT ✅ (scalar store), vsstb preconditions ✅ (rank-N strided store), membar ✅. Owed: predicate tiles, DINTLV fusion, scatter (§7.2). |
+| **M2** | predicate tiles (i1 + `pb*` density) → pld/pst; gather via index; vsstb/ONEPT/vscatter; DINTLV fusion; membar insertion | **partial**: gather ✅, scatter ✅, masked store ✅, ONEPT ✅ (scalar store), vsstb preconditions ✅ (rank-N strided store), membar ✅, register-readable bounds check ✅. Owed: predicate tiles, DINTLV fusion (§7.2). |
 | **M3** | cost model (§3) for the non-dominant choices; spill model deferred | **blocked on hardware**: the selection mechanisms are in place (dist hint, escape hatches, structural dominance rules) but the table needs the six §3.5 measurements; parity cannot be checked without a 950DT. See §7.3. |
 | **M4** | i64, `elem=` reinterpret, US/DS/SPLT/BDINTLV (probe first) | optional |
 
@@ -922,9 +922,9 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Area | State |
 |---|---|
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes |
-| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather index, scalar (ONEPT) store, masked store |
-| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register iter_args, masked store → masked `transfer_write`, `VST_VLD` barrier insertion |
-| Tests | 33 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index, scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads |
+| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register iter_args, `VST_VLD` barrier insertion |
+| Tests | 35 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 
@@ -938,9 +938,6 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
   `ave.hir.vload <DINTLV_*>` saves one instruction and needs provenance tracking in the pass
   (map register value → originating `tile.vload`, check single use, erase the first form). It is
   an optimisation, not a correctness gap — P5's canonical form is the unfused one.
-* **Element scatter through `index`.** `vector.scatter`'s AVE pattern is a `return failure()`
-  stub, so a scatter must be emitted as `ave.hir.vscatter` directly. Strided stores already
-  cover the real cases (§4.4d), which is why R11 keeps this deferred.
 
 ### 7.3 M3: what the cost model actually is here
 
