@@ -26,6 +26,7 @@ struct UBAccess {
 struct BarrierAnalysis {
   DenseMap<Value, Value> rootCache;
   DenseMap<Operation *, std::optional<UBAccess>> accessCache;
+  DenseMap<Region *, SmallVector<Value, 4>> regionWriteCache;
 
   Value rootOf(Value value) {
     auto it = rootCache.find(value);
@@ -70,11 +71,22 @@ struct BarrierAnalysis {
   }
 
   void collectRegionWrites(Region &region, SmallPtrSetImpl<Value> &writes) {
+    auto it = regionWriteCache.find(&region);
+    if (it != regionWriteCache.end()) {
+      for (Value value : it->second)
+        writes.insert(value);
+      return;
+    }
+    SmallPtrSet<Value, 8> found;
     region.walk([&](Operation *op) {
       if (auto access = getAccess(op))
         if (access->isWrite)
-          writes.insert(access->root);
+          found.insert(access->root);
     });
+    SmallVector<Value, 4> cached(found.begin(), found.end());
+    regionWriteCache[&region] = cached;
+    for (Value value : found)
+      writes.insert(value);
   }
 
   void insertBarriersInRegion(Region &region, SmallPtrSetImpl<Value> &written) {

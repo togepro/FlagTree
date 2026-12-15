@@ -287,6 +287,8 @@ Notes that the sub-VL decision and the backend make necessary:
   subviews; dynamic offsets fall back to walking constant `memref.subview` chains. The check
   only runs when the root and tile have the same element type and a zero-based contiguous
   root layout (so `memref.view`/`reinterpret_cast` unit changes cannot skew the byte math).
+  `memref.view`/`reinterpret_cast` chains are therefore conservatively treated as the dynamic
+  contract; a future byte-normalized trace could retain static offsets across same-size views.
   Zero-element tiles are rejected by the frontend and verifier.
 * **Broadcasts and scalar ops.** `tt.broadcast` lowers through `vector.broadcast` after
   shaping the flat register to the source tile and casting back (so BRC loads plus
@@ -983,7 +985,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 92 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 95 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 

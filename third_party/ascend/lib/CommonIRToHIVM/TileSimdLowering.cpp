@@ -135,6 +135,73 @@ Value TileSimdLowering::materializeRegisterConstant(
       loc, regType, DenseElementsAttr::get(regType, values));
 }
 
+Value TileSimdLowering::materializeMakeRange(OpBuilder &builder, Location loc,
+                                               triton::MakeRangeOp range) {
+  auto tensor = dyn_cast<RankedTensorType>(range.getType());
+  if (!tensor)
+    return Value();
+  VectorType regType = toRegisterType(tensor);
+  SmallVector<Attribute> values;
+  int64_t count = range.getEnd() - range.getStart();
+  if (count != regType.getNumElements())
+    return Value();
+  for (int64_t i = 0; i < count; ++i)
+    values.push_back(builder.getI32IntegerAttr(i));
+  Value indexVector = builder.create<arith::ConstantOp>(
+      loc, regType, DenseElementsAttr::get(regType, values));
+  if (range.getStart() != 0) {
+    Value start = builder.create<arith::ConstantOp>(
+        loc, builder.getI32IntegerAttr(range.getStart()));
+    Value splat = builder.create<vector::BroadcastOp>(loc, regType, start);
+    indexVector = builder.create<arith::AddIOp>(loc, regType, indexVector, splat);
+  }
+  return indexVector;
+}
+
+FailureOr<Value> TileSimdLowering::getOrMaterializeRegister(
+    Value logical, IRMapping &registers, Location loc, Operation *consumer) {
+  if (Value mapped = registers.lookupOrNull(logical))
+    return mapped;
+  auto cached = materializedConstants.find(logical);
+  if (cached != materializedConstants.end()) {
+    registers.map(logical, cached->second);
+    return cached->second;
+  }
+  Value materialized;
+  OpBuilder cacheBuilder(entryBlock, entryBlock->begin());
+  if (auto constant = logical.getDefiningOp<arith::ConstantOp>()) {
+    materialized = materializeRegisterConstant(cacheBuilder, loc, constant);
+  } else if (auto range = logical.getDefiningOp<triton::MakeRangeOp>()) {
+    materialized = materializeMakeRange(cacheBuilder, loc, range);
+  }
+  if (materialized) {
+    materializedConstants[logical] = materialized;
+    registers.map(logical, materialized);
+    return materialized;
+  }
+  InFlightDiagnostic diag =
+      consumer->emitOpError()
+      << "uses a tensor that is not register-resident; bring it in with "
+         "tle.vload";
+  if (Operation *def = logical.getDefiningOp())
+    diag << " (operand defined by '" << def->getName() << "')";
+  return failure();
+}
+
+Value TileSimdLowering::asTileVector(OpBuilder &builder, Location loc,
+                                     Value value, VectorType tileType) {
+  if (value.getType() == tileType)
+    return value;
+  return builder.create<vector::ShapeCastOp>(loc, tileType, value);
+}
+
+Value TileSimdLowering::asFlatVector(OpBuilder &builder, Location loc,
+                                     Value value, VectorType flatType) {
+  if (value.getType() == flatType)
+    return value;
+  return builder.create<vector::ShapeCastOp>(loc, flatType, value);
+}
+
 void TileSimdLowering::markVectorFunction() {
   auto *ctx = scopeOp.getContext();
   scopeOp->setAttr("outline", UnitAttr::get(ctx));
@@ -269,7 +336,7 @@ LogicalResult TileSimdLowering::lowerLoad(
     SmallVectorImpl<Operation *> &replaced) {
   Location loc = load.getLoc();
   Value tile = registers.lookupOrDefault(load->getOperand(0));
-  auto memref = getTileType(load, tile);
+  auto memref = getTileType(load, tile, &traceCache);
   if (failed(memref))
     return failure();
   auto tensor = dyn_cast<RankedTensorType>(load.getResult().getType());
@@ -302,10 +369,11 @@ LogicalResult TileSimdLowering::lowerLoad(
       return load.emitOpError(
           "gather requires a full-register tile; sub-register gathers are "
           "not supported yet");
-    Value indexVector = registers.lookupOrNull(logicalIndex);
-    if (!indexVector)
-      return load.emitOpError("gathers with an index that is not register-resident; "
-                              "bring it in with tle.vload");
+    auto indexOr =
+        getOrMaterializeRegister(logicalIndex, registers, loc, load);
+    if (failed(indexOr))
+      return failure();
+    Value indexVector = *indexOr;
     int64_t expectedIndexBits = elemBits == 16 ? 16 : 32;
     auto indexVecType = dyn_cast<VectorType>(indexVector.getType());
     if (!indexVecType || indexVecType.getRank() != 1 ||
@@ -336,7 +404,8 @@ LogicalResult TileSimdLowering::lowerLoad(
     distInfo = *resolved;
   }
   if (failed(checkRegisterReadable(load, tile, *memref,
-                                   requiredLoadReadableBits(distInfo))))
+                                   requiredLoadReadableBits(distInfo),
+                                   &traceCache)))
     return failure();
   Value padding = getZeroScalar(loc, tensor.getElementType());
   SmallVector<Value> indices(memref->getRank(), zero);
@@ -350,10 +419,8 @@ LogicalResult TileSimdLowering::lowerLoad(
   SmallVector<bool> inBounds(tileVecType.getRank(), true);
   auto read = builder.create<vector::TransferReadOp>(
       loc, tileVecType, tile, indices, padding, ArrayRef<bool>(inBounds));
-  Value registerValue = read.getResult();
-  if (tileVecType != regType)
-    registerValue =
-        builder.create<vector::ShapeCastOp>(loc, regType, registerValue);
+  Value registerValue =
+      asFlatVector(builder, loc, read.getResult(), regType);
   registers.map(load.getResult(), registerValue);
   replaced.push_back(load);
   return success();
@@ -364,15 +431,17 @@ LogicalResult TileSimdLowering::lowerStore(
     SmallVectorImpl<Operation *> &replaced) {
   Location loc = store.getLoc();
   Value tile = registers.lookupOrDefault(store->getOperand(0));
-  auto memref = getTileType(store, tile);
+  auto memref = getTileType(store, tile, &traceCache);
   if (failed(memref))
     return failure();
   Value logical = store.getValue();
-  Value value = registers.lookupOrNull(logical);
-  if (!value) {
-    if (isa<RankedTensorType>(logical.getType()))
-      return store.emitOpError("stores a value that is not register-resident; "
-                               "bring it in with tle.vload");
+  Value value;
+  if (isa<RankedTensorType>(logical.getType())) {
+    auto resolved = getOrMaterializeRegister(logical, registers, loc, store);
+    if (failed(resolved))
+      return failure();
+    value = *resolved;
+  } else {
     value = registers.lookupOrDefault(logical);
   }
   VectorType tileVecType = toTileVectorType(*memref);
@@ -381,17 +450,20 @@ LogicalResult TileSimdLowering::lowerStore(
     flatValue = builder.create<vector::BroadcastOp>(
         loc, VectorType::get({1}, memref->getElementType()), value);
     value = builder.create<vector::BroadcastOp>(loc, tileVecType, value);
-  } else if (value.getType() != tileVecType) {
-    value = builder.create<vector::ShapeCastOp>(loc, tileVecType, value);
+  } else {
+    value = asTileVector(builder, loc, value, tileVecType);
   }
   Value mask;
   if (Value logicalMask = store.getMask()) {
-    mask = registers.lookupOrNull(logicalMask);
-    if (!mask)
-      return store.emitOpError("masked store needs a register-resident mask");
-    if (mask.getType() != tileVecType.clone(builder.getI1Type()))
-      mask = builder.create<vector::ShapeCastOp>(
-          loc, VectorType::get(tileVecType.getShape(), builder.getI1Type()), mask);
+    auto maskOr =
+        getOrMaterializeRegister(logicalMask, registers, loc, store);
+    if (failed(maskOr))
+      return failure();
+    mask = *maskOr;
+    VectorType tileMaskType =
+        VectorType::get(tileVecType.getShape(), builder.getI1Type());
+    if (mask.getType() != tileMaskType)
+      mask = builder.create<vector::ShapeCastOp>(loc, tileMaskType, mask);
   }
   Value zero = getZeroIndex(loc);
   SmallVector<Value> indices(memref->getRank(), zero);
@@ -467,10 +539,11 @@ LogicalResult TileSimdLowering::lowerReduce(OpBuilder &builder,
   if (reduce->getNumOperands() != 1 || reduce->getNumResults() != 1)
     return reduce.emitOpError("only a single-operand, single-result reduction is "
                               "supported");
-  Value input = registers.lookupOrNull(reduce->getOperand(0));
-  if (!input)
-    return reduce.emitOpError("reduces a tensor that is not register-resident; "
-                              "bring it in with tle.vload");
+  auto inputOr = getOrMaterializeRegister(reduce->getOperand(0), registers,
+                                          loc, reduce);
+  if (failed(inputOr))
+    return failure();
+  Value input = *inputOr;
   auto sourceTensor =
       dyn_cast<RankedTensorType>(reduce->getOperand(0).getType());
   Type resultType = reduce->getResult(0).getType();
@@ -495,19 +568,22 @@ LogicalResult TileSimdLowering::lowerJoinSplit(OpBuilder &builder, Operation *op
                                                IRMapping &registers) {
   Location loc = op->getLoc();
   if (auto join = dyn_cast<triton::JoinOp>(op)) {
-    Value lhs = registers.lookupOrNull(join.getLhs());
-    Value rhs = registers.lookupOrNull(join.getRhs());
-    if (!lhs || !rhs)
-      return join.emitOpError("joins a tensor that is not register-resident");
+    auto lhsOr = getOrMaterializeRegister(join.getLhs(), registers, loc, join);
+    if (failed(lhsOr))
+      return failure();
+    auto rhsOr = getOrMaterializeRegister(join.getRhs(), registers, loc, join);
+    if (failed(rhsOr))
+      return failure();
     registers.map(join.getResult(),
-                  builder.create<vector::InterleaveOp>(loc, lhs, rhs));
+                  builder.create<vector::InterleaveOp>(loc, *lhsOr, *rhsOr));
     return success();
   }
   auto split = cast<triton::SplitOp>(op);
-  Value src = registers.lookupOrNull(split.getSrc());
-  if (!src)
-    return split.emitOpError("splits a tensor that is not register-resident");
-  auto deinterleaved = builder.create<vector::DeinterleaveOp>(loc, src);
+  auto srcOr = getOrMaterializeRegister(split.getSrc(), registers, loc, split);
+  if (failed(srcOr))
+    return failure();
+  auto deinterleaved =
+      builder.create<vector::DeinterleaveOp>(loc, *srcOr);
   registers.map(split.getOutLHS(), deinterleaved.getResult(0));
   registers.map(split.getOutRHS(), deinterleaved.getResult(1));
   return success();
@@ -521,24 +597,19 @@ LogicalResult TileSimdLowering::lowerBroadcast(OpBuilder &builder,
   auto dstTensor = dyn_cast<RankedTensorType>(broadcast.getResult().getType());
   if (!srcTensor || !dstTensor)
     return broadcast.emitOpError("broadcast expects ranked tensor types");
-  Value src = registers.lookupOrNull(broadcast.getSrc());
-  if (!src)
-    return broadcast.emitOpError(
-        "broadcasts a tensor that is not register-resident; bring it in with "
-        "tle.vload");
+  auto srcOr =
+      getOrMaterializeRegister(broadcast.getSrc(), registers, loc, broadcast);
+  if (failed(srcOr))
+    return failure();
   VectorType srcTile =
       VectorType::get(srcTensor.getShape(), srcTensor.getElementType());
   VectorType dstTile =
       VectorType::get(dstTensor.getShape(), dstTensor.getElementType());
   VectorType regType = toRegisterType(dstTensor);
-  Value shapedSrc = src;
-  if (shapedSrc.getType() != srcTile)
-    shapedSrc = builder.create<vector::ShapeCastOp>(loc, srcTile, shapedSrc);
+  Value shapedSrc = asTileVector(builder, loc, *srcOr, srcTile);
   Value broadcasted =
       builder.create<vector::BroadcastOp>(loc, dstTile, shapedSrc);
-  Value flat = broadcasted;
-  if (flat.getType() != regType)
-    flat = builder.create<vector::ShapeCastOp>(loc, regType, flat);
+  Value flat = asFlatVector(builder, loc, broadcasted, regType);
   registers.map(broadcast.getResult(), flat);
   return success();
 }
@@ -572,25 +643,10 @@ LogicalResult TileSimdLowering::lowerConstant(OpBuilder &builder,
 LogicalResult TileSimdLowering::lowerMakeRange(OpBuilder &builder,
                                                triton::MakeRangeOp range,
                                                IRMapping &registers) {
-  Location loc = range.getLoc();
-  auto tensor = dyn_cast<RankedTensorType>(range.getType());
-  if (!tensor)
-    return range.emitOpError("expects a ranked tensor result");
-  VectorType regType = toRegisterType(tensor);
-  SmallVector<Attribute> values;
-  int64_t count = range.getEnd() - range.getStart();
-  if (count != regType.getNumElements())
-    return range.emitOpError("expects a lane count matching the range extent");
-  for (int64_t i = 0; i < count; ++i)
-    values.push_back(builder.getI32IntegerAttr(i));
-  Value indexVector = builder.create<arith::ConstantOp>(
-      loc, regType, DenseElementsAttr::get(regType, values));
-  if (range.getStart() != 0) {
-    Value start = builder.create<arith::ConstantOp>(
-        loc, builder.getI32IntegerAttr(range.getStart()));
-    Value splat = builder.create<vector::BroadcastOp>(loc, regType, start);
-    indexVector = builder.create<arith::AddIOp>(loc, regType, indexVector, splat);
-  }
+  Value indexVector =
+      materializeMakeRange(builder, range.getLoc(), range);
+  if (!indexVector)
+    return range.emitOpError("expects a dense ranked lane-index result");
   registers.map(range.getResult(), indexVector);
   return success();
 }
@@ -598,18 +654,21 @@ LogicalResult TileSimdLowering::lowerMakeRange(OpBuilder &builder,
 LogicalResult TileSimdLowering::lowerShapeChange(OpBuilder &builder,
                                                  Operation *op,
                                                  IRMapping &registers) {
+  Location loc = op->getLoc();
   if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
-    Value src = registers.lookupOrNull(expand.getSrc());
-    if (!src)
-      return expand.emitOpError("expands a tensor that is not register-resident");
-    registers.map(expand.getResult(), src);
+    auto srcOr =
+        getOrMaterializeRegister(expand.getSrc(), registers, loc, expand);
+    if (failed(srcOr))
+      return failure();
+    registers.map(expand.getResult(), *srcOr);
     return success();
   }
   auto reshape = cast<triton::ReshapeOp>(op);
-  Value src = registers.lookupOrNull(reshape.getSrc());
-  if (!src)
-    return reshape.emitOpError("reshapes a tensor that is not register-resident");
-  registers.map(reshape.getResult(), src);
+  auto srcOr =
+      getOrMaterializeRegister(reshape.getSrc(), registers, loc, reshape);
+  if (failed(srcOr))
+    return failure();
+  registers.map(reshape.getResult(), *srcOr);
   return success();
 }
 
@@ -617,6 +676,12 @@ LogicalResult TileSimdLowering::lowerPureScalar(OpBuilder &builder,
                                                 Operation *op,
                                                 IRMapping &registers,
                                                 bool insertBeforeEachOp) {
+  StringRef dialect = op->getName().getDialect()->getNamespace();
+  if (dialect != "arith" && dialect != "memref")
+    return op->emitOpError()
+           << "unsupported scalar operation in a SIMD scope (only arith/memref "
+              "scalar ops are supported): '"
+           << op->getName() << "'";
   if (!insertBeforeEachOp) {
     Operation *clone = op->clone();
     SmallVector<Value> clonedOperands;
@@ -645,26 +710,11 @@ LogicalResult TileSimdLowering::lowerElementwise(OpBuilder &builder,
   operands.reserve(op->getNumOperands());
   for (Value operand : op->getOperands()) {
     if (isa<RankedTensorType>(operand.getType())) {
-      Value mapped = registers.lookupOrNull(operand);
-      if (!mapped) {
-        if (auto constant = operand.getDefiningOp<arith::ConstantOp>()) {
-          mapped = materializeRegisterConstant(builder, loc, constant);
-          if (mapped)
-            registers.map(operand, mapped);
-        }
-      }
-      if (!mapped) {
-        InFlightDiagnostic diag =
-            op->emitOpError()
-            << "operates on a tensor defined outside the SIMD region; bring "
-               "it in with tle.vload";
-        if (Operation *def = operand.getDefiningOp())
-          diag << " (operand defined by '" << def->getName() << "')";
-        else
-          diag << " (operand has no defining op)";
-        return diag;
-      }
-      operands.push_back(mapped);
+      auto mapped =
+          getOrMaterializeRegister(operand, registers, loc, op);
+      if (failed(mapped))
+        return failure();
+      operands.push_back(*mapped);
     } else {
       operands.push_back(registers.lookupOrDefault(operand));
     }

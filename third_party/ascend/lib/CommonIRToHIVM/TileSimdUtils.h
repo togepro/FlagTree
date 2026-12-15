@@ -7,6 +7,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LogicalResult.h"
+#include "llvm/ADT/DenseMap.h"
 #include <optional>
 
 namespace mlir::triton::simd_scope {
@@ -14,10 +15,25 @@ namespace mlir::triton::simd_scope {
 /// Result of walking a buffer value through subview/cast/reinterpret/view ops.
 /// `staticElementOffset` is present only when every traversed offset/stride is
 /// static and the element type is unchanged all the way to the root.
+///
+/// `memref.view` and `reinterpret_cast` chains are conservatively treated as
+/// unprovable (dynamic contract) because their element-width or byte-offset
+/// units differ; a future byte-normalized trace could keep the static offset
+/// across same-size views.
 struct MemRefTrace {
   Value root;
   std::optional<int64_t> staticElementOffset;
   Type rootElementType;
+};
+
+/// Per-lowering-session cache for memref chain traces, so alignment, V4b
+/// readable-extent checks and repeated accesses share one chain walk.
+class MemRefTraceCache {
+public:
+  const MemRefTrace &trace(Value memref);
+
+private:
+  llvm::DenseMap<Value, MemRefTrace> cache;
 };
 
 /// Follow buffer views back to the underlying allocation / block argument.
@@ -37,15 +53,18 @@ bool hasContiguousLayout(MemRefType type, int64_t *offsetOut = nullptr,
 /// Static V4 check: non-unit strides must be 32-byte multiples and provable base
 /// offsets must be 32-byte aligned.
 LogicalResult checkTileAlignment(Operation *op, Value tile,
-                                 MemRefType tileType);
+                                 MemRefType tileType,
+                                 MemRefTraceCache *cache = nullptr);
 
 /// V4b readable-extent check for a sub-register load.
 LogicalResult checkRegisterReadable(Operation *op, Value tile,
-                                    MemRefType tileType, int64_t requiredBits);
+                                    MemRefType tileType, int64_t requiredBits,
+                                    MemRefTraceCache *cache = nullptr);
 
 /// Validate that `tile` is a static, non-empty UB memref fitting one register
 /// and satisfying the V4 alignment contract.
-FailureOr<MemRefType> getTileType(Operation *op, Value tile);
+FailureOr<MemRefType> getTileType(Operation *op, Value tile,
+                                   MemRefTraceCache *cache = nullptr);
 
 /// Flat register type for a logical tensor: one vector, lanes in tile order.
 VectorType toRegisterType(RankedTensorType tensor);

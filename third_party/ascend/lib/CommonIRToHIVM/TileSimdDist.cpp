@@ -3,6 +3,7 @@
 #include "TileSimdDist.h"
 #include "TileSimdUtils.h"
 #include "ascend/include/CommonIRToHIVM/SimdScopeUtils.h"
+#include "llvm/ADT/StringMap.h"
 
 namespace mlir::triton::simd_scope {
 namespace {
@@ -85,10 +86,23 @@ const DistInfo kDistTable[] = {
 } // namespace
 
 const DistInfo *lookupDistHint(StringRef name, DistSide side) {
-  for (const DistInfo &info : kDistTable)
-    if (info.name == name && info.side == side)
-      return &info;
-  return nullptr;
+  static const llvm::StringMap<const DistInfo *> loadMap = [] {
+    llvm::StringMap<const DistInfo *> map;
+    for (const DistInfo &info : kDistTable)
+      if (info.side == DistSide::Load)
+        map[info.name] = &info;
+    return map;
+  }();
+  static const llvm::StringMap<const DistInfo *> storeMap = [] {
+    llvm::StringMap<const DistInfo *> map;
+    for (const DistInfo &info : kDistTable)
+      if (info.side == DistSide::Store)
+        map[info.name] = &info;
+    return map;
+  }();
+  const auto &map = side == DistSide::Load ? loadMap : storeMap;
+  auto it = map.find(name);
+  return it == map.end() ? nullptr : it->second;
 }
 
 int64_t requiredLoadReadableBits(const DistInfo *info) {
@@ -102,10 +116,18 @@ FailureOr<const DistInfo *> resolveDistHint(Operation *op, MemRefType tileType,
   bool isLoad = side == DistSide::Load;
   StringRef name = dist.getValue();
   const DistInfo *info = lookupDistHint(name, side);
-  if (!info)
+  if (!info) {
+    DistSide otherSide = isLoad ? DistSide::Store : DistSide::Load;
+    if (lookupDistHint(name, otherSide))
+      return op->emitOpError()
+             << "unknown dist hint '" << name << "' for "
+             << (isLoad ? "tile.vload" : "tile.vstore") << "; it is a "
+             << (isLoad ? "store" : "load") << " distribution, not a "
+             << (isLoad ? "load" : "store") << " distribution";
     return op->emitOpError()
            << "unknown dist hint '" << name << "' for "
            << (isLoad ? "tile.vload" : "tile.vstore");
+  }
   if (info->multiResult)
     return op->emitOpError()
            << "dist hint '" << name

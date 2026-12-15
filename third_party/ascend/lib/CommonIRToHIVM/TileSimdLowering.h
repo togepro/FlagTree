@@ -9,7 +9,9 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "TileSimdUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseMap.h"
 #include <optional>
 
 namespace mlir::triton::simd_scope {
@@ -61,6 +63,15 @@ private:
 
   Value materializeRegisterConstant(OpBuilder &builder, Location loc,
                                     arith::ConstantOp constant);
+  Value materializeMakeRange(OpBuilder &builder, Location loc,
+                             triton::MakeRangeOp range);
+  FailureOr<Value> getOrMaterializeRegister(Value logical,
+                                            IRMapping &registers, Location loc,
+                                            Operation *consumer);
+  Value asTileVector(OpBuilder &builder, Location loc, Value value,
+                     VectorType tileType);
+  Value asFlatVector(OpBuilder &builder, Location loc, Value value,
+                     VectorType flatType);
   void markVectorFunction();
 
   // Reusable scope-level constants (inserted at the entry block head so they
@@ -73,6 +84,8 @@ private:
 
   scope::ScopeOp scopeOp;
   Block *entryBlock = nullptr;
+  MemRefTraceCache traceCache;
+  DenseMap<Value, Value> materializedConstants;
   Value zeroIndex;
   DenseMap<Type, Value> zeroScalars;
   DenseMap<Type, Value> zeroVectors;

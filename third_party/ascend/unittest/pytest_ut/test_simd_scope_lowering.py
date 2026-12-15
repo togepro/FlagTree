@@ -10,6 +10,10 @@ import os
 
 os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 
+import json
+import pathlib
+import re
+
 import pytest
 import triton
 import triton.language as tl
@@ -39,6 +43,19 @@ class Options:
 
 def compile_and_lower(kernel, signature):
     """TTIR -> CommonIRToHIVM, the pass that owns the SIMD rewrite."""
+    return compile_and_lower_impl(kernel, signature, add_inliner=True)
+
+
+def compile_and_lower_no_inliner(kernel, signature):
+    """Like compile_and_lower but skips the canonicalizing inliner.
+
+    Constant-trip scf.for loops are unrolled/removed by canonicalization in the
+    normal pipeline; skipping it lets barrier tests exercise the loop path.
+    """
+    return compile_and_lower_impl(kernel, signature, add_inliner=False)
+
+
+def compile_and_lower_impl(kernel, signature, add_inliner):
     src = ASTSource(kernel, signature, {})
     context = ir.context()
     ir.load_dialects(context)
@@ -49,7 +66,8 @@ def compile_and_lower(kernel, signature):
     assert module.verify(), "TTIR is not legal"
 
     pm = ir.pass_manager(context)
-    ir_passes.common.add_inliner(pm)
+    if add_inliner:
+        ir_passes.common.add_inliner(pm)
     ascend_passes.ttir.add_commonir_to_hivm(pm)
     pm.run(module, "commonir-to-hivm")
     assert module.verify(), "IR is not legal after the SIMD lowering"
@@ -778,6 +796,102 @@ def kernel_scalar_cast_after_reduce(X):
         tle.vstore(o, s.to(tl.float32))
 
 
+
+@triton.jit
+def kernel_hoisted_const_broadcast(X):
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tl.full((1, ), 2.0, tl.float32)
+        tle.vstore(o, tl.broadcast_to(a, (64, )))
+
+
+@triton.jit
+def kernel_hoisted_const_reduce(X):
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tl.full((64, ), 2.0, tl.float32)
+        tle.vstore(o, tl.sum(a, axis=0))
+
+
+@triton.jit
+def kernel_hoisted_const_join(X):
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tl.full((32, ), 2.0, tl.float32)
+        b = tl.full((32, ), 3.0, tl.float32)
+        tle.vstore(o, tl.interleave(a, b))
+
+
+@triton.jit
+def kernel_hoisted_const_gather_index(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        idx = tl.full((64, ), 1, tl.int32)
+        v = tle.vload(x, idx)
+        tle.vstore(o, v)
+
+
+@triton.jit
+def kernel_hoisted_const_mask(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        m = tl.full((64, ), True, tl.int1)
+        tle.vstore(x, v, mask=m)
+
+
+@triton.jit
+def kernel_const_loop_zero_trip(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        tle.vstore(x, acc)
+        for _ in tl.range(0, 0, num_stages=2):
+            tle.vstore(o, tle.vload(x))
+        w = tle.vload(x)
+        tle.vstore(o, w)
+
+
+@triton.jit
+def kernel_const_loop_one_trip(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        tle.vstore(x, acc)
+        for _ in tl.range(0, 1, num_stages=2):
+            tle.vstore(o, tle.vload(x))
+        w = tle.vload(x)
+        tle.vstore(o, w)
+
+
+@triton.jit
+def kernel_const_loop_body_store_load_after(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        tle.vstore(x, acc)
+        for _ in tl.range(0, 1, num_stages=2):
+            tle.vstore(x, acc)
+        w = tle.vload(x)
+        tle.vstore(o, w)
+
+
+@triton.jit
+def kernel_const_loop_store_before_load_inside(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        tle.vstore(x, acc)
+        for _ in tl.range(0, 1, num_stages=2):
+            w = tle.vload(x)
+            tle.vstore(o, w)
+
+
 @triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
@@ -1254,6 +1368,75 @@ def test_lowering_scalar_float_and_cast_after_reduce():
 
     mlir = compile_and_lower(kernel_scalar_cast_after_reduce, {"X": "*i32"})
     assert "arith.sitofp" in mlir
+
+
+
+def test_lowering_materializes_hoisted_tensor_constants():
+    mlir = compile_and_lower(kernel_hoisted_const_broadcast, {"X": "*fp32"})
+    assert "vector<64xf32>" in mlir
+    assert "vector.transfer_write" in mlir
+
+    mlir = compile_and_lower(kernel_hoisted_const_reduce, {"X": "*fp32"})
+    assert "vector.reduction <add>" in mlir
+
+    mlir = compile_and_lower(kernel_hoisted_const_join, {"X": "*fp32"})
+    assert "vector.interleave" in mlir
+
+    mlir = compile_and_lower(kernel_hoisted_const_gather_index, {"X": "*fp32"})
+    assert "vector.gather" in mlir
+
+    mlir = compile_and_lower(kernel_hoisted_const_mask, {"X": "*fp32"})
+    assert "vector.transfer_write" in mlir
+
+
+def test_lowering_constant_loop_barriers():
+    mlir = compile_and_lower_no_inliner(kernel_const_loop_zero_trip,
+                                        {"X": "*fp32"})
+    assert "scf.for" in mlir
+    # Zero-trip is not proven to execute: the pre-loop write is not ordered by
+    # a barrier that only runs inside the body, so both barriers remain.
+    assert mlir.count("ave.hir.membar") == 2
+
+    mlir = compile_and_lower_no_inliner(kernel_const_loop_one_trip,
+                                        {"X": "*fp32"})
+    assert "scf.for" in mlir
+    # One-trip loop: the body barrier definitely runs, so no extra post-loop
+    # barrier is needed for the store-before-loop/read-after-loop case.
+    assert mlir.count("ave.hir.membar") == 1
+
+    mlir = compile_and_lower_no_inliner(
+        kernel_const_loop_body_store_load_after, {"X": "*fp32"})
+    assert "scf.for" in mlir
+    # The body writes the buffer, so the load after the loop needs a barrier.
+    assert mlir.count("ave.hir.membar") == 1
+
+    mlir = compile_and_lower_no_inliner(
+        kernel_const_loop_store_before_load_inside, {"X": "*fp32"})
+    assert "scf.for" in mlir
+    # A store before the loop orders a load inside the body via a body barrier.
+    assert mlir.count("ave.hir.membar") == 1
+
+
+def test_tile_simd_dist_table_matches_flir_whitelists():
+    root = pathlib.Path(__file__).resolve().parents[4]
+    flir_src = (root / "third_party/flir/lib/Dialect/CommonIR/IR/CommonIROps.cpp").read_text()
+    dist_src = (root / "third_party/ascend/lib/CommonIRToHIVM/TileSimdDist.cpp").read_text()
+
+    def body(text, marker):
+        start = text.index(marker)
+        end = text.index("\n}\n", start)
+        return text[start:end]
+
+    def names(text, marker):
+        return set(re.findall(r'"([A-Z][A-Za-z0-9_]*)"', body(text, marker)))
+
+    load_table = set(re.findall(r'LOAD_DIST_(?:FULL|UNSUPPORTED)\("([^"]+)"', dist_src))
+    store_table = set(re.findall(r'STORE_DIST_(?:FULL|UNSUPPORTED)\("([^"]+)"', dist_src))
+    load_flir = names(flir_src, "static bool isKnownLoadDist")
+    load_flir |= names(flir_src, "static bool isMultiResultLoadDist")
+    store_flir = names(flir_src, "static bool isKnownStoreDist")
+    assert load_table == load_flir
+    assert store_table == store_flir
 
 
 def test_lowering_rejects_unsupported_ops():

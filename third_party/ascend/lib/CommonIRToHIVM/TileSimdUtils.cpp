@@ -8,6 +8,13 @@
 
 namespace mlir::triton::simd_scope {
 
+const MemRefTrace &MemRefTraceCache::trace(Value memref) {
+  auto it = cache.find(memref);
+  if (it == cache.end())
+    it = cache.insert({memref, traceMemRef(memref)}).first;
+  return it->second;
+}
+
 MemRefTrace traceMemRef(Value memref) {
   MemRefTrace trace;
   Value current = memref;
@@ -27,6 +34,7 @@ MemRefTrace traceMemRef(Value memref) {
           int64_t sourceOffset = 0;
           if (failed(sourceType.getStridesAndOffset(sourceStrides,
                                                     sourceOffset))) {
+            (void)sourceOffset;
             offsetProvable = false;
           } else {
             auto offsets = subview.getMixedOffsets();
@@ -122,7 +130,8 @@ bool hasContiguousLayout(MemRefType type, int64_t *offsetOut,
 }
 
 LogicalResult checkTileAlignment(Operation *op, Value tile,
-                                 MemRefType tileType) {
+                                 MemRefType tileType,
+                                 MemRefTraceCache *cache) {
   constexpr int64_t kBlockBits = 32 * 8;
   int64_t elemBits = tileType.getElementTypeBitWidth();
   SmallVector<int64_t> strides;
@@ -147,10 +156,12 @@ LogicalResult checkTileAlignment(Operation *op, Value tile,
   int64_t offsetElems = 0;
   if (!ShapedType::isDynamic(layoutOffset)) {
     offsetElems = layoutOffset;
-  } else if (auto staticOffset = getStaticElementOffset(tile)) {
-    offsetElems = *staticOffset;
   } else {
-    return success();
+    const MemRefTrace &trace =
+        cache ? cache->trace(tile) : traceMemRef(tile);
+    if (!trace.staticElementOffset)
+      return success();
+    offsetElems = *trace.staticElementOffset;
   }
   int64_t offsetBits = offsetElems * elemBits;
   if (offsetElems < 0 || offsetBits % kBlockBits != 0)
@@ -162,7 +173,8 @@ LogicalResult checkTileAlignment(Operation *op, Value tile,
 }
 
 LogicalResult checkRegisterReadable(Operation *op, Value tile,
-                                    MemRefType tileType, int64_t requiredBits) {
+                                    MemRefType tileType, int64_t requiredBits,
+                                    MemRefTraceCache *cache) {
   int64_t tileBits =
       tileType.getNumElements() * tileType.getElementTypeBitWidth();
   if (requiredBits <= 0 || tileBits >= requiredBits ||
@@ -172,15 +184,14 @@ LogicalResult checkRegisterReadable(Operation *op, Value tile,
   int64_t tileOffset = 0;
   if (failed(tileType.getStridesAndOffset(tileStrides, tileOffset)))
     return success();
+  const MemRefTrace &trace = cache ? cache->trace(tile) : traceMemRef(tile);
   if (ShapedType::isDynamic(tileOffset)) {
-    auto staticOffset = getStaticElementOffset(tile);
-    if (!staticOffset)
+    if (!trace.staticElementOffset)
       return success();
-    tileOffset = *staticOffset;
+    tileOffset = *trace.staticElementOffset;
   }
   if (tileOffset < 0)
     return success();
-  MemRefTrace trace = traceMemRef(tile);
   auto rootType = dyn_cast<MemRefType>(trace.root.getType());
   if (!rootType || !rootType.hasStaticShape() ||
       rootType.getElementType() != tileType.getElementType())
@@ -206,7 +217,8 @@ LogicalResult checkRegisterReadable(Operation *op, Value tile,
          << " bytes";
 }
 
-FailureOr<MemRefType> getTileType(Operation *op, Value tile) {
+FailureOr<MemRefType> getTileType(Operation *op, Value tile,
+                                   MemRefTraceCache *cache) {
   auto memref = dyn_cast<MemRefType>(tile.getType());
   if (!memref) {
     op->emitOpError("expects a memref tile; the buffer was not materialised");
@@ -231,7 +243,7 @@ FailureOr<MemRefType> getTileType(Operation *op, Value tile) {
                       << "holds " << kVectorRegisterBits;
     return failure();
   }
-  if (failed(checkTileAlignment(op, tile, memref)))
+  if (failed(checkTileAlignment(op, tile, memref, cache)))
     return failure();
   return memref;
 }
