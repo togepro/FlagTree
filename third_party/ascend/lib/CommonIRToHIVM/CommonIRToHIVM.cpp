@@ -288,6 +288,12 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
 
   LogicalResult matchAndRewrite(tile::SubViewOp op,
                                 PatternRewriter &rewriter) const override {
+    // A nested tile.subview must be lowered before its user: materializing it
+    // through getAsMemRef would insert an unrealized_conversion_cast that drops
+    // the inner subview's strides/offset (and is not an address op the SIMD
+    // lowering can keep). Defer this pattern until the source is a memref.
+    if (op.getOperand(0).getDefiningOp<tile::SubViewOp>())
+      return failure();
     // 1. Convert the source buffer and deduce the result type
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());

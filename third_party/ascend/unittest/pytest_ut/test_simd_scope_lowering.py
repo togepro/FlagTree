@@ -260,6 +260,19 @@ def kernel_store_only_loop(X, N):
             tle.vstore(x, tle.vload(x))
 
 
+
+@triton.jit
+def kernel_nested_subview(X):
+    """Chained tile.subview calls must lower without conversion-cast leftovers."""
+    x = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.dsa.subview(x, (8, ), (120, ), (1, ))
+        b = tle.dsa.subview(a, (0, ), (64, ), (1, ))
+        v = tle.vload(b)
+        tle.vstore(o, v)
+
+
 @triton.jit
 def kernel_subview_in_loop(X, O, N):
     """Address arithmetic/views in a loop body must be cloned into the new body."""
@@ -797,6 +810,14 @@ def test_lowering_loop_preserves_attributes():
     mlir = compile_and_lower(kernel_loop_attribute, {"X": "*fp32", "O": "*fp32", "N": "i32"})
     assert "scf.for" in mlir
     assert "tt.num_stages = 2" in mlir
+
+
+
+def test_lowering_nested_subviews():
+    mlir = compile_and_lower(kernel_nested_subview, {"X": "*fp32"})
+    assert mlir.count("memref.subview") == 2
+    assert "unrealized_conversion_cast" not in mlir
+    assert "vector.transfer_read" in mlir
 
 
 def test_lowering_subview_in_loop():

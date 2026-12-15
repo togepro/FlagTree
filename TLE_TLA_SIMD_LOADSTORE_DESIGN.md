@@ -267,19 +267,20 @@ Notes that the sub-VL decision and the backend make necessary:
 * **`index` and `dist` are mutually exclusive** on both ops, and indexed ops require a rank-1
   tile (flatten the view first). A rank-N tile with `dist` is supported: the AVE op takes one
   zero index per memref dimension and the mask/value are flattened to the register form.
-  Scatter (`vstore` with `index`) currently requires 32-bit element types with `i32` indices
-  and a tensor value; gather indices are `i32`, or `i16` for 16-bit elements. The frontend and
-  verifier reject the unsupported combinations before lowering.
-* **A `dist` value belongs to one side.** `tle.vload` accepts only the target's load
-  distributions (`NORM`, `BRC_*`, `E2B_*`, `BLK`, `UNPK_*`, ...); `tle.vstore` accepts only
-  store distributions (`NORM_B*`, `ONEPT_*`, `PK_*`, `INTLV_*`, ...). The `tile.vload` /
-  `tile.vstore` verifiers keep the two sets separate and reject a cross-side hint. The
-  `_B<width>` suffix must match the tile element width (e.g. `NORM_B8` on f32 is rejected),
-  `BRC_*`/`ONEPT_*` require a one-element tile, and the two-result `DINTLV_*` load hints are
-  rejected until the fused lowering handles both results. The direct hint path currently
-  supports `NORM`, `BRC_*`, `E2B_B16/B32`, `BLK`, `UNPK_*` loads and `NORM_B*`/`ONEPT_B*`
-  stores; block hints also must divide into whole 32-byte blocks (1..8), and other known
-  enum names (for example `PK_*`, `INTLV_*`, `MRG*`, `SPLT*`, `US/DS`) are rejected with a
+  Scatter (`vstore` with `index`) currently requires 32-bit element types with `i32` indices,
+  a tensor value, and a full-register tile/index; gather indices are `i32`, or `i16` for
+  16-bit elements. The frontend and verifier reject the unsupported combinations before
+  lowering.
+* **A `dist` value belongs to one side and must be supported by the direct hint path.**
+  `tle.vload` takes load distributions; `tle.vstore` takes store distributions, and the
+  `tile.vload` / `tile.vstore` verifiers keep the two sets separate and reject cross-side
+  hints. The `_B<width>` suffix must match the tile element width (e.g. `NORM_B8` on f32 is
+  rejected), `BRC_*`/`ONEPT_*` require a one-element tile, and two-result `DINTLV_*` load
+  hints are rejected until the fused lowering handles both results. The pass's direct hint
+  path currently supports `NORM`, `BRC_*`, `E2B_B16/B32`, `BLK`, `UNPK_*` loads and
+  `NORM_B*`/`ONEPT_B*` stores; block hints also must divide into whole 32-byte blocks (1..8).
+  Other known enum names (for example `PK_*`, `INTLV_*`, `MRG*`, `SPLT*`, `US/DS`) still pass
+  the frontend/name checks for propagation tests, but are rejected by lowering with a
   diagnostic until their layout contracts are validated.
 * **Gather is full-register and 16-/32-bit.** `tle.vload(..., index=...)` supports 16- and
   32-bit elements and requires both the tile and the index vector to fill one 2048-bit
@@ -309,7 +310,7 @@ Notes that the sub-VL decision and the backend make necessary:
 | V4 | base address is 32B aligned (root UB allocations are 32B-aligned), and each non-unit, non-size-1 stride is a multiple of `32/sizeof(T)` — checked statically from the layout and constant memref.subview offsets; a dynamic tile offset remains the documented contract (like V4b) and dynamic non-unit strides are rejected | avoids the unstable `vldas/vldus` path |
 | V4b | the source buffer provides a full readable VL (256 B) behind the tile base, or the selected `dist`'s read extent fits (§1.3 rule 5). Verifier checks static offsets against the `tile.alloc` shape; UB allocs are rounded to 256 B | a sub-VL tile still triggers a 256 B read; this is a UB-overflow class of bug |
 | V5 | the value type of `vstore` equals the tile's element type and shape — **except** the scalar ONEPT form (a scalar value into a static one-element tile) | no implicit convert on store (TLA's `PK_*` misuse is a real bug class) |
-| V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1, contiguous tile and has the same shape as the result/value; gather requires a full-register tile/index (16-/32-bit elements; i16 indices only for 16-bit elements; index fits one SIMD register), scatter indices are `i32` and scatter values are 32-bit; scalar stores take no index/mask; `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
+| V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1, contiguous tile and has the same shape as the result/value; gather requires a full-register tile/index (16-/32-bit elements; i16 indices only for 16-bit elements; index fits one SIMD register), scatter requires a full-register 32-bit value and i32 index; scalar stores take no index/mask; `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
 | V7 | only inside `tle.scope.simd()`; no nesting; no `return` inside | as in `simd-zsm`'s code generator |
 | V8 | `dist` hint, if given, is legal for this op side and supported by the direct hint path, its `_B<width>` suffix matches the tile element width, `BRC_*`/`ONEPT_*` are used on one-element tiles, `E2B`/`BLK` divide into 1..8 whole 32-byte blocks, two-result `DINTLV_*` hints and unvalidated hint patterns are rejected, and strided dist-hinted stores are rejected | hint must not be able to produce invalid or wrong AVE IR |
 
@@ -955,7 +956,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 80 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 82 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 

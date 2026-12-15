@@ -273,6 +273,15 @@ def kernel_scope_simd_subvl_gather(X, O):
         tle.vstore(o, v)
 
 
+
+@triton.jit
+def kernel_scope_simd_subvl_scatter(X, O):
+    o = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tl.arange(0, 32).to(tl.float32)
+        tle.vstore(o, v, tl.arange(0, 32))
+
+
 @triton.jit
 def kernel_scope_simd_i8_gather(X, O):
     x = tle.dsa.alloc((256, ), tl.int8, tle.dsa.ascend.UB)
@@ -299,7 +308,7 @@ def kernel_scope_simd_dist(X, O):
     o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     with al.scope.simd():
         v = tle.vload(x, dist="NORM")
-        tle.vstore(o, v, dist="PK_B32")
+        tle.vstore(o, v, dist="NORM_B32")
 
 
 
@@ -459,7 +468,7 @@ def test_scope_simd_dist_hint():
     """`dist` is carried through to the boundary ops as a string hint."""
     mlir = compile_kernel(kernel_scope_simd_dist, {"X": "*fp32", "O": "*fp32"}, {})
     assert mlir.count('dist = "NORM"') == 1
-    assert mlir.count('dist = "PK_B32"') == 1
+    assert mlir.count('dist = "NORM_B32"') == 1
 
 
 def test_scope_simd_too_wide_rejected():
@@ -529,6 +538,13 @@ def test_scope_simd_scalar_mask_rejected():
 def test_scope_simd_gather_constraints(kernel, match):
     with pytest.raises((ValueError, CompilationError, RuntimeError), match=match):
         compile_kernel(kernel, {"X": "*fp32", "O": "*fp32"}, {})
+
+
+
+def test_scope_simd_subvl_scatter_rejected():
+    with pytest.raises((ValueError, CompilationError, RuntimeError),
+                       match="requires a full-register tile"):
+        compile_kernel(kernel_scope_simd_subvl_scatter, {"X": "*fp32", "O": "*fp32"}, {})
 
 
 def test_scope_simd_bad_dist_rejected(capfd):

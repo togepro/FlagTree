@@ -193,6 +193,9 @@ def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _genera
         lanes = 1
         for dim in dst.shape:
             lanes *= dim
+        if lanes * dst.dtype.primitive_bitwidth != VL_BITS:
+            raise ValueError("tle.vstore with index requires a full-register tile; "
+                             "sub-register scatters are not supported yet")
         wanted = tl.block_type(tl.int32, [lanes])
         if index.type != wanted:
             raise ValueError(f"tle.vstore index type {index.type} does not match the "
