@@ -282,6 +282,18 @@ Notes that the sub-VL decision and the backend make necessary:
   Other known enum names (for example `PK_*`, `INTLV_*`, `MRG*`, `SPLT*`, `US/DS`) still pass
   the frontend/name checks for propagation tests, but are rejected by lowering with a
   diagnostic until their layout contracts are validated.
+* **Tile layouts and readable extent.** Constant subview offsets are folded into static
+  result layouts, so V4b's readable-extent check covers constant-offset sub-register
+  subviews; dynamic offsets fall back to walking constant `memref.subview` chains. The check
+  only runs when the root and tile have the same element type and a zero-based contiguous
+  root layout (so `memref.view`/`reinterpret_cast` unit changes cannot skew the byte math).
+  Zero-element tiles are rejected by the frontend and verifier.
+* **Broadcasts and scalar ops.** `tt.broadcast` lowers through `vector.broadcast` after
+  shaping the flat register to the source tile and casting back (so BRC loads plus
+  `tl.broadcast_to` and rank-N implicit broadcasts work). Pure scalar ops with no regions
+  and no side effects (scalar arithmetic, casts, comparisons, selects, views) are kept and
+  have their operands remapped after reductions/loops; scalar math emits the same arith ops
+  inside the outlined SIMD region.
 * **Gather is full-register and 16-/32-bit.** `tle.vload(..., index=...)` supports 16- and
   32-bit elements and requires both the tile and the index vector to fill one 2048-bit
   register (i16 indices for 16-bit elements, i32 otherwise). 8-bit and sub-register gathers
@@ -316,11 +328,11 @@ Notes that the sub-VL decision and the backend make necessary:
 
 | # | Rule | Rationale |
 |---|---|---|
-| V1 | `src/dst` is a `tile.buf` in `UB`; rank ≥ 1; all dims static | `ave.hir.vload` needs a static 1-D memref |
+| V1 | `src/dst` is a `tile.buf` in `UB`; rank ≥ 1; all dims static and positive (zero-element tiles rejected) | `ave.hir.vload` needs a static 1-D memref |
 | V2 | `src/dst` is a `tile.subview` (or a whole `tile.buf`), never a raw pointer | DMA is `tile.load/tile.store`'s job |
 | V3 | `numel × sizeof(T) ≤ 2048` bits (≤ one VL, P3/R1); sub-VL is allowed and needs no mask | `ave.hir.vload`'s result is one register; the tensor type bounds the observable lanes |
 | V4 | base address is 32B aligned (root UB allocations are 32B-aligned), and each non-unit, non-size-1 stride is a multiple of `32/sizeof(T)` — checked statically from the layout and constant memref.subview offsets; a dynamic tile offset remains the documented contract (like V4b) and dynamic non-unit strides are rejected | avoids the unstable `vldas/vldus` path |
-| V4b | the source buffer provides a full readable VL (256 B) behind the tile base, or the selected `dist`'s read extent fits (§1.3 rule 5). Verifier checks static offsets against the `tile.alloc` shape; UB allocs are rounded to 256 B | a sub-VL tile still triggers a 256 B read; this is a UB-overflow class of bug |
+| V4b | the source buffer provides a full readable VL (256 B) behind the tile base, or the selected `dist`'s read extent fits (§1.3 rule 5). Verifier checks static type offsets and falls back to constant subview-chain offsets against the root allocation (same element type required); UB allocs are rounded to 256 B | a sub-VL tile still triggers a 256 B read; this is a UB-overflow class of bug |
 | V5 | the value type of `vstore` equals the tile's element type and shape — **except** the scalar ONEPT form (a scalar value into a static one-element tile) | no implicit convert on store (TLA's `PK_*` misuse is a real bug class) |
 | V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1, contiguous tile and has the same shape as the result/value; gather requires a full-register tile/index (16-/32-bit elements; i16 indices only for 16-bit elements; index fits one SIMD register), scatter requires a full-register 32-bit value and i32 index; scalar stores take no index/mask; `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
 | V7 | only inside `tle.scope.simd()`; no nesting; no `return` inside | as in `simd-zsm`'s code generator |
@@ -647,8 +659,11 @@ Three things that only show up once it runs on real IR, worth knowing before tou
   leave the buffer untouched. Masking in practice needs `tt.make_range` (a lane index vector —
   the identity form is what `ArithToHIVMAVE` folds into the hardware index generator) and
   `tt.splat` (`vector.broadcast`), so both are supported.
-* **M1 limits** are diagnostics, not silent gaps: `tt.reduce`/`tt.interleave`/`tt.split` are not
-  lowered yet.
+* **Implemented tensor forms** include `tt.reduce` (full rank-1 reductions over supported
+  add/max/min/xor combiners), `tt.join`/`tt.split` (`vector.interleave`/`deinterleave`),
+  `tt.broadcast` (including BRC + `tl.broadcast_to` and rank-N broadcasts), `tt.make_range`,
+  `tt.splat`, and pure scalar operations on reduction/loop results. Unsupported forms are
+  rejected with diagnostics rather than silently lowered.
 
 ### 4.4 Stage 5 — `TileSimdSelect` (fusion, cost-driven)
 
@@ -968,7 +983,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 87 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 92 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 

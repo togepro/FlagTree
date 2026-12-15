@@ -28,6 +28,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
@@ -161,10 +162,14 @@ static std::optional<int64_t> getStaticElementOffset(Value memref) {
       current = cast.getSource();
       continue;
     }
+    if (isa<memref::ReinterpretCastOp, memref::ViewOp>(def))
+      return std::nullopt;
     break;
   }
   auto rootType = dyn_cast<MemRefType>(current.getType());
-  if (!rootType)
+  auto tileType = dyn_cast<MemRefType>(memref.getType());
+  if (!rootType || !tileType ||
+      rootType.getElementType() != tileType.getElementType())
     return std::nullopt;
   SmallVector<int64_t> rootStrides;
   int64_t rootOffset = 0;
@@ -365,12 +370,20 @@ static LogicalResult checkRegisterReadable(Operation *op, Value tile,
     return success();
   SmallVector<int64_t> tileStrides;
   int64_t tileOffset = 0;
-  if (failed(tileType.getStridesAndOffset(tileStrides, tileOffset)) ||
-      ShapedType::isDynamic(tileOffset) || tileOffset < 0)
+  if (failed(tileType.getStridesAndOffset(tileStrides, tileOffset)))
+    return success();
+  if (ShapedType::isDynamic(tileOffset)) {
+    auto staticOffset = getStaticElementOffset(tile);
+    if (!staticOffset)
+      return success();
+    tileOffset = *staticOffset;
+  }
+  if (tileOffset < 0)
     return success();
   Value root = getRootBuffer(tile);
   auto rootType = dyn_cast<MemRefType>(root.getType());
-  if (!rootType || !rootType.hasStaticShape())
+  if (!rootType || !rootType.hasStaticShape() ||
+      rootType.getElementType() != tileType.getElementType())
     return success();
   int64_t rootOffset = 0;
   bool rootOffsetStatic = false;
@@ -412,6 +425,10 @@ static FailureOr<MemRefType> getTileType(Operation *op, Value tile) {
   auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(memref.getMemorySpace());
   if (!space || space.getAddressSpace() != hivm::AddressSpace::UB) {
     op->emitOpError("expects a UB tile");
+    return failure();
+  }
+  if (memref.getNumElements() <= 0) {
+    op->emitOpError("expects a non-empty tile (zero-element tiles are invalid)");
     return failure();
   }
   int64_t bits = memref.getNumElements() * memref.getElementTypeBitWidth();
@@ -475,7 +492,8 @@ static std::optional<vector::CombiningKind> getCombiningKind(Operation *combiner
 /// The helpers are straight-line: Triton's standard library adds a second,
 /// unreachable block (`ub.poison`) after the real body, which is allowed, but a
 /// callee with real control flow is refused rather than spliced unsoundly.
-static LogicalResult inlineCallSite(triton::CallOp call) {
+static LogicalResult
+inlineCallSite(triton::CallOp call, SmallVectorImpl<triton::CallOp> &worklist) {
   auto callee = dyn_cast_or_null<triton::FuncOp>(
       SymbolTable::lookupNearestSymbolFrom(call, call.getCalleeAttr()));
   if (!callee)
@@ -496,8 +514,11 @@ static LogicalResult inlineCallSite(triton::CallOp call) {
        llvm::zip(entry.getArguments(), call.getOperands()))
     mapping.map(argument, operand);
   OpBuilder builder(call);
-  for (Operation &op : entry.without_terminator())
-    builder.clone(op, mapping);
+  for (Operation &op : entry.without_terminator()) {
+    Operation *cloned = builder.clone(op, mapping);
+    if (auto nestedCall = dyn_cast<triton::CallOp>(cloned))
+      worklist.push_back(nestedCall);
+  }
   for (auto [from, to] : llvm::zip(ret.getOperands(), call.getResults()))
     to.replaceAllUsesWith(mapping.lookupOrDefault(from));
   call.erase();
@@ -505,15 +526,20 @@ static LogicalResult inlineCallSite(triton::CallOp call) {
 }
 
 static LogicalResult inlineCallsInScope(scope::ScopeOp vf) {
-  while (true) {
-    SmallVector<triton::CallOp> calls;
-    vf.walk([&](triton::CallOp call) { calls.push_back(call); });
-    if (calls.empty())
-      return success();
-    for (triton::CallOp call : calls)
-      if (failed(inlineCallSite(call)))
-        return failure();
+  SmallVector<triton::CallOp> worklist;
+  vf.walk([&](triton::CallOp call) { worklist.push_back(call); });
+  constexpr int kMaxInlinedCalls = 256;
+  int inlined = 0;
+  while (!worklist.empty()) {
+    triton::CallOp call = worklist.pop_back_val();
+    if (++inlined > kMaxInlinedCalls)
+      return vf.emitError(
+          "call inlining exceeded the limit inside a SIMD scope; recursive "
+          "calls are not supported");
+    if (failed(inlineCallSite(call, worklist)))
+      return failure();
   }
+  return success();
 }
 
 /// A vector-store followed by a vector-load of the same buffer needs an explicit
@@ -760,9 +786,13 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
     bool isControlFlow = isa<scf::ForOp>(op);
     if (!hasTensorResult &&
         !isa<tile::VStoreOp, triton::ReduceOp>(op) && !isControlFlow) {
-      if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
-              arith::ConstantOp, arith::IndexCastOp, arith::AddIOp,
-              arith::MulIOp, arith::SubIOp, arith::DivUIOp, arith::RemUIOp>(op)) {
+      // Keep pure scalar/address/view ops (scalar constants, arithmetic,
+      // casts, comparisons, selects, bitwise ops, memref views). Reject
+      // region/control-flow and side-effecting ops.
+      bool isKeptScalar = op->getNumRegions() == 0 &&
+                          op->getNumSuccessors() == 0 &&
+                          isMemoryEffectFree(op);
+      if (isKeptScalar) {
         // The entry block keeps its originals in place, but operand values
         // produced by rewritten ops (a reduction, a rebuilt loop) must be
         // remapped or these kept ops would reference erased values. A rebuilt
@@ -1061,6 +1091,37 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         indexVector = builder.create<arith::AddIOp>(loc, regType, indexVector, splat);
       }
       registers.map(range.getResult(), indexVector);
+      replaced.push_back(op);
+      continue;
+    }
+
+    // Broadcasting a register tensor across unit dimensions (including the
+    // 1-element BRC result). Keep the register in flat form but shape it to the
+    // source tile for vector.broadcast, then cast the result back to flat.
+    if (auto broadcast = dyn_cast<triton::BroadcastOp>(op)) {
+      auto srcTensor = dyn_cast<RankedTensorType>(broadcast.getSrc().getType());
+      auto dstTensor =
+          dyn_cast<RankedTensorType>(broadcast.getResult().getType());
+      if (!srcTensor || !dstTensor)
+        return op->emitOpError("broadcast expects ranked tensor types");
+      Value src = registers.lookupOrNull(broadcast.getSrc());
+      if (!src)
+        return op->emitOpError("broadcasts a tensor that is not register-resident; "
+                               "bring it in with tle.vload");
+      VectorType srcTile =
+          VectorType::get(srcTensor.getShape(), srcTensor.getElementType());
+      VectorType dstTile =
+          VectorType::get(dstTensor.getShape(), dstTensor.getElementType());
+      VectorType regType = toRegisterType(dstTensor);
+      Value shapedSrc = src;
+      if (shapedSrc.getType() != srcTile)
+        shapedSrc = builder.create<vector::ShapeCastOp>(loc, srcTile, shapedSrc);
+      Value broadcasted =
+          builder.create<vector::BroadcastOp>(loc, dstTile, shapedSrc);
+      Value flat = broadcasted;
+      if (flat.getType() != regType)
+        flat = builder.create<vector::ShapeCastOp>(loc, regType, flat);
+      registers.map(broadcast.getResult(), flat);
       replaced.push_back(op);
       continue;
     }

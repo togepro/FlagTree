@@ -298,6 +298,21 @@ def kernel_scope_simd_i8_gather(X, O):
         tle.vstore(o, v)
 
 
+
+@triton.jit
+def kernel_scope_nested_non_simd_in_simd(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope.simd():
+        with al.scope.vector():
+            pass
+
+
+@triton.jit
+def kernel_scope_zero_tile(X):
+    x = tle.dsa.alloc((0, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        tle.vstore(x, tle.vload(x))
+
+
 @triton.jit
 def kernel_scope_simd_vload(X, O, N: tl.constexpr):
     """The M1 shape: tile.vload -> tensor ops -> tile.vstore inside one scope.scope."""
@@ -559,6 +574,20 @@ def test_scope_simd_subvl_scatter_rejected():
     with pytest.raises((ValueError, CompilationError, RuntimeError),
                        match="requires a full-register tile"):
         compile_kernel(kernel_scope_simd_subvl_scatter, {"X": "*fp32", "O": "*fp32"}, {})
+
+
+
+def test_scope_nested_non_simd_in_simd_rejected():
+    with pytest.raises((CompilationError, ValueError),
+                       match="cannot nest a non-SIMD scope inside a SIMD scope"):
+        compile_kernel(kernel_scope_nested_non_simd_in_simd,
+                       {"x_ptr": "*fp32", "n": "i32"}, {"BLOCK": 256})
+
+
+def test_scope_zero_tile_rejected():
+    with pytest.raises((ValueError, CompilationError, RuntimeError),
+                       match="positive dimensions"):
+        compile_kernel(kernel_scope_zero_tile, {"X": "*fp32"}, {})
 
 
 def test_scope_simd_bad_dist_rejected(capfd):

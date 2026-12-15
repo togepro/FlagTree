@@ -259,6 +259,8 @@ def handle_scope_with(generator, node):
     if mode is None:
         raise ValueError("scope() requires a core mode: 'cube', 'vector', or 'simd'")
     simd = mode == "simd"
+    if getattr(generator, "_tle_simd_scope", False) and not simd:
+        raise ValueError("cannot nest a non-SIMD scope inside a SIMD scope")
     if simd:
         scope_attrs = _simd_scope_attrs(generator, node)
     else:

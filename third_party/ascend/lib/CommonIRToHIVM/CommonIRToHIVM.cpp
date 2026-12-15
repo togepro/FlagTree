@@ -298,9 +298,10 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());
 
-    // 2. Map dynamic offsets directly to OpFoldResult
-    SmallVector<OpFoldResult> mixedOffsets = llvm::to_vector<4>(llvm::map_range(
-        op.getOffsets(), [](Value v) { return OpFoldResult(v); }));
+    // 2. Fold constant offsets to attributes so the result layout offset is
+    // static when possible; dynamic offsets stay Values.
+    SmallVector<OpFoldResult> mixedOffsets =
+        getAsOpFoldResult(op.getOffsets());
 
     // 3. Unpack static sizes and strides into OpFoldResult arrays
     SmallVector<OpFoldResult> mixedSizes = getAsOpFoldResult(op.getSizesAttr());

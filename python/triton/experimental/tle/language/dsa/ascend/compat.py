@@ -75,6 +75,9 @@ def _check_vreg_tile(buf, op):
     """
     if not isinstance(buf, buffer):
         raise TypeError(f"{op} expects a tle buffer tile, got {type(buf).__name__}")
+    if any(dim <= 0 for dim in buf.shape):
+        raise ValueError(f"{op}: tile shape {list(buf.shape)} must have positive "
+                         f"dimensions")
     numel = 1
     for dim in buf.shape:
         numel *= dim

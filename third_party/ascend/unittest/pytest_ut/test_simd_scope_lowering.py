@@ -713,6 +713,71 @@ def kernel_rank2_ontept_scalar(X):
         tle.vstore(o, s, dist="ONEPT_B32")
 
 
+
+@triton.jit
+def kernel_v4b_small_alloc(X):
+    """A sub-register subview load still needs one readable register behind it."""
+    src = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((16, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (0, ), (16, ), (1, ))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_v4b_tail_subview(X):
+    """A non-zero static subview offset must account for the remaining UB."""
+    src = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (32, ), (32, ), (1, ))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_broadcast_brc(X):
+    """BRC one-element load followed by tl.broadcast_to."""
+    s = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(s, dist="BRC_B32")
+        b = tl.broadcast_to(a, (64, ))
+        tle.vstore(o, b)
+
+
+@triton.jit
+def kernel_broadcast_rank2(X):
+    """Rank-2 implicit broadcasting [8,8] + [1,8]."""
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    y = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        b = tle.vload(tle.dsa.subview(y, (0, 0), (1, 8), (1, 1)))
+        tle.vstore(o, a + b)
+
+
+@triton.jit
+def kernel_float_scalar_after_reduce(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.sum(v, axis=0) * 2.0)
+
+
+@triton.jit
+def kernel_scalar_cast_after_reduce(X):
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        s = tl.sum(v, axis=0)
+        tle.vstore(o, s.to(tl.float32))
+
+
 @triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
@@ -1157,6 +1222,38 @@ def test_lowering_rank2_one_element_ontept_scalar():
     mlir = compile_and_lower(kernel_rank2_ontept_scalar, {"X": "*fp32"})
     assert "ave.hir.masked_store <ONEPT_B32>" in mlir
     assert "memref<1x1xf32" in mlir
+
+
+
+def test_lowering_v4b_subregister_subviews(capfd):
+    for kernel, sig in (
+        (kernel_v4b_small_alloc, {"X": "*fp32"}),
+        (kernel_v4b_tail_subview, {"X": "*fp32"}),
+    ):
+        with pytest.raises(RuntimeError):
+            compile_and_lower(kernel, sig)
+        assert "readable bits remain" in capfd.readouterr().err
+
+
+def test_lowering_broadcast_brc_and_rank2():
+    mlir = compile_and_lower(kernel_broadcast_brc, {"X": "*fp32"})
+    assert "ave.hir.vload <BRC_B32>" in mlir
+    assert "vector.broadcast" in mlir
+    assert "vector.transfer_write" in mlir
+
+    mlir = compile_and_lower(kernel_broadcast_rank2, {"X": "*fp32"})
+    assert "vector.broadcast" in mlir
+    assert "vector<8x8xf32>" in mlir
+    assert "vector<64xf32>" in mlir
+
+
+def test_lowering_scalar_float_and_cast_after_reduce():
+    mlir = compile_and_lower(kernel_float_scalar_after_reduce, {"X": "*fp32"})
+    assert "vector.reduction <add>" in mlir
+    assert "arith.mulf" in mlir
+
+    mlir = compile_and_lower(kernel_scalar_cast_after_reduce, {"X": "*i32"})
+    assert "arith.sitofp" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():
