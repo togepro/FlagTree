@@ -1097,6 +1097,34 @@ def kernel_nested_inlined_call(X, N):
         v = tle.vload(x)
         scale = _loop_callee(N)
         tle.vstore(x, v + scale)
+@triton.jit
+def kernel_register_pressure_loads(X):
+    """Three loads live at once: a low register budget forces a remat or spill."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        b = tle.vload(x)
+        c = tle.vload(x)
+        d = a + b
+        e = c + d
+        f = e * a
+        tle.vstore(o, f)
+
+
+@triton.jit
+def kernel_register_pressure_arith(X):
+    """Three computed values live at once: only spilling can lower the peak."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        x1 = a * 2.0
+        x2 = a + 1.0
+        x3 = a - 3.0
+        y = x1 + x2
+        z = y + x3
+        tle.vstore(o, z)
 
 
 @triton.jit
@@ -1777,6 +1805,47 @@ def test_lowering_scalar_store_no_dead_broadcast():
     assert mlir.count("vector.broadcast") == 1
     mlir = compile_and_lower(kernel_ontept_scalar, {"X": "*fp32"})
     assert mlir.count("vector.broadcast") == 1
+def _write_cost_model(tmp_path, **values):
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps(values))
+    return str(path)
+
+
+def test_spill_model_rematerializes_loads(tmp_path, monkeypatch):
+    """With a tiny register budget, cheaper loads are re-read rather than spilled."""
+    # Two registers forces pressure; re-reading (1) beats store+reload+barrier (100).
+    path = _write_cost_model(tmp_path, vectorRegisters=2, spillStoreCost=100.0,
+                             spillReloadCost=100.0, membarCost=100.0,
+                             rematerializeLoadCost=1.0)
+    monkeypatch.setenv("TLE_SIMD_COST_MODEL", path)
+    mlir = compile_and_lower(kernel_register_pressure_loads, {"X": "*fp32"})
+    assert "tle.simd.rematerialized" in mlir
+    # No scratch allocation was added (only the two tiles), and a load was cloned.
+    assert mlir.count("memref.alloc") == 2
+    assert mlir.count("vector.transfer_read") > 3
+    assert "tle.simd.peakLiveAfter" in mlir
+
+
+def test_spill_model_spills_computed_values(tmp_path, monkeypatch):
+    """When remat is expensive, computed values spill through a scratch UB tile."""
+    path = _write_cost_model(tmp_path, vectorRegisters=2, spillStoreCost=1.0,
+                             spillReloadCost=1.0, membarCost=1.0,
+                             rematerializeLoadCost=100.0)
+    monkeypatch.setenv("TLE_SIMD_COST_MODEL", path)
+    mlir = compile_and_lower(kernel_register_pressure_arith, {"X": "*fp32"})
+    assert "tle.simd.spilled" in mlir
+    # A scratch allocation, its store and reloads, and the VST_VLD barrier.
+    assert mlir.count("memref.alloc") > 2
+    assert "ave.hir.membar" in mlir
+    assert mlir.count("vector.transfer_write") > 1
+    assert mlir.count("vector.transfer_read") > 1
+
+
+def test_spill_model_absent_leaves_pressure_annotated():
+    """Without an override the default table leaves the scope unspilled."""
+    mlir = compile_and_lower(kernel_register_pressure_loads, {"X": "*fp32"})
+    assert "tle.simd.vectorRegisters = 32" in mlir
+    assert "tle.simd.spilled = 0" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

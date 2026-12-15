@@ -5,6 +5,7 @@ add_triton_library(CommonIRToHIVM
   TileSimdDist.cpp
   TileSimdBarrierAnalysis.cpp
   TileSimdLowering.cpp
+  TileSimdSpillCostModel.cpp
   ReduceSumStrengthPass.cpp
 
   DEPENDS

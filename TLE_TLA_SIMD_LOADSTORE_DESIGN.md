@@ -998,7 +998,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, bit-packed predicate tiles (`i1`, 64/128/256 lanes → `pb32/pb16/pb8`, NORM/US/DS loads, unmasked stores, 32-byte alignment/read extent), register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint or predicate tile), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint or predicate tile), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 105 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 108 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 
@@ -1182,3 +1182,70 @@ mlir::bmu::BMUDialect,
 standalone dialect libraries.)
 
 ---
+
+## 8. Register-spill cost model (`tle-simd-spill-cost-model` branch)
+
+This is the only TLE-side decision that genuinely trades off measured costs rather than
+following a structural rule: when a SIMD scope's live vector registers exceed the register
+file, is it cheaper to **rematerialize** a value at its use, **spill** it to a UB scratch tile
+and reload it, or leave it in a register? The implementation is in
+`third_party/ascend/lib/CommonIRToHIVM/TileSimdSpillCostModel.cpp` (`applySpillModel`), driven by a table
+whose numbers are **placeholders until measured on 950DT**.
+
+### 8.1 Table
+
+| key | meaning | default (placeholder) |
+|---|---|---|
+| `vectorRegisters` | number of architectural vector registers before pressure is a problem | 32 |
+| `spillStoreCost` | cost of storing one register (VL) to a UB scratch slot | 1.0 |
+| `spillReloadCost` | cost of reloading one register from the scratch slot | 1.0 |
+| `membarCost` | cost of the `VST_VLD` barrier before each reload | 1.0 |
+| `rematerializeLoadCost` | cost of re-issuing a read from the original tile at a use | 1.0 |
+
+Override the table per compilation by pointing `TLE_SIMD_COST_MODEL` at a JSON file (see
+[`tle_simd_cost_model.example.json`](./tle_simd_cost_model.example.json)):
+
+```sh
+TLE_SIMD_COST_MODEL=$PWD/tle_simd_cost_model.example.json python ... # compile
+```
+
+The pass reads the file on every module run, so changing numbers needs no rebuild and can be
+done without touching the compiler.
+
+### 8.2 What the pass decides
+
+1. Compute liveness over the scope's block and annotate the scope with the peak live-register
+   count (`tle.simd.peakLiveBefore`). Loops/nested regions are **not** transformed yet (status
+   `skipped-nested`); a budget below the operands an op itself needs is status
+   `budget-below-minimum` instead of an unbounded spill loop.
+2. While peak > `vectorRegisters`, pick the value live at the peak cut with the cheapest action:
+   * `vector.transfer_read` (and vector constants): **rematerialize** — clone the read (or
+     constant) before each use and drop the original. Legal only if the root buffer is not
+     written between def and last use; cost = `uses × rematerializeLoadCost` (0 for constants).
+   * any memory-effect-free computed value: **spill** — allocate a UB scratch tile at the
+     enclosing function's entry, store the value right after its definition, and reload it
+     before each use behind a `VST_VLD` `ave.hir.membar`. Cost =
+     `spillStoreCost + uses × (spillReloadCost + membarCost)`.
+   Only values that span at least one live cut strictly inside their range are candidates, so
+   the loop always terminates and never moves a value next to its own use.
+3. Record `tle.simd.peakLiveAfter`, `tle.simd.spilled`, `tle.simd.rematerialized`,
+   `tle.simd.spillCost` (sum of chosen actions) and `tle.simd.spillStatus`
+   (`ok` / `unmet` / `skipped-nested` / `budget-below-minimum`) as attributes on the scope, so
+   the decision is inspectable in the IR / debug dump without a profiler.
+
+### 8.3 Measuring the table on a 950DT
+
+The JSON keys are deliberately written as cycle-like costs of the individual actions so each
+can be measured independently with small TLE kernels and the NPU profiler / `msprof`, then
+plugged in without a rebuild:
+
+* `vectorRegisters` — inspect the ISA/register file docs, or binary-search the smallest budget
+  where a kernel's runtime stops growing (spill threshold).
+* `spillStoreCost` / `spillReloadCost` — a loop with a long dependent chain of `vsts`/`vlds`
+  to a UB scratch tile vs. an equivalent arithmetic chain; `membarCost` is the delta with/without
+  the `VST_VLD` barrier.
+* `rematerializeLoadCost` — a loop of `vlds` from the same UB tile vs. keeping the value in a
+  register.
+
+A table measured on a real 950DT should replace the defaults; until then the pass is a
+mechanism with explicit placeholders, not a calibrated policy.
