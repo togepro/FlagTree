@@ -966,11 +966,10 @@ cannot be done without a 950DT (R18). What the work established about the select
 **A sub-register tile load reads a whole 256-byte register.** `HIVMLoadOpLowering` coerces the
 result vector to `VL_BITS / elemBits` lanes, so a 32-lane `f32` tile still issues
 `vldsx1.v64f32`. The tile base therefore needs one register of readable storage behind it
-(rule V4b, §1.3 rule 5). The pass does not enforce this: it cannot prove it for a dynamic
-subview offset, and TLA's own kernels rely on padded buffers. Any kernel that puts a
-sub-register tile within 256 bytes of the end of its UB allocation over-reads. The fix, when it
-is worth doing, is a pass option that rejects a sub-register tile whose *root* allocation is
-shorter than one register.
+(rule V4b, §1.3 rule 5). The pass now enforces this **statically when it is provable**: a
+sub-register tile whose static offset leaves fewer than 2048 bits in its root allocation is
+rejected with a diagnostic that asks for a padded UB buffer. A dynamic subview offset or a
+dynamic root shape remains the documented contract (the read is still one register wide).
 
 ---
 

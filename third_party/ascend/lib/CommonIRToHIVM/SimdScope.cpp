@@ -95,6 +95,45 @@ static Value getRootBuffer(Value memref) {
   return current;
 }
 
+
+/// A contiguous load reads a whole register even when the tile is narrower: the
+/// backend coerces the vector to VL_BITS / elemBits lanes before emitting `vlds`,
+/// and a load has no predicate to gate the extra bytes. A sub-register tile is
+/// therefore only safe when one whole register is readable behind its base. That
+/// is provable when the tile offset and the root allocation are static; a dynamic
+/// offset stays a documented contract (rule V4b).
+static LogicalResult checkRegisterReadable(Operation *op, Value tile,
+                                           MemRefType tileType) {
+  int64_t tileBits = tileType.getNumElements() * tileType.getElementTypeBitWidth();
+  if (tileBits >= kVectorRegisterBits)
+    return success();
+  SmallVector<int64_t> tileStrides;
+  int64_t tileOffset = 0;
+  if (failed(tileType.getStridesAndOffset(tileStrides, tileOffset)) ||
+      ShapedType::isDynamic(tileOffset) || tileOffset < 0)
+    return success();
+  Value root = getRootBuffer(tile);
+  auto rootType = dyn_cast<MemRefType>(root.getType());
+  if (!rootType || !rootType.hasStaticShape())
+    return success();
+  SmallVector<int64_t> rootStrides;
+  int64_t rootOffset = 0;
+  if (failed(rootType.getStridesAndOffset(rootStrides, rootOffset)) ||
+      rootOffset != 0)
+    return success();
+  int64_t remainingBits =
+      (rootType.getNumElements() - tileOffset) * tileType.getElementTypeBitWidth();
+  if (remainingBits >= kVectorRegisterBits)
+    return success();
+  return op->emitOpError()
+         << "reads a whole " << kVectorRegisterBits << "-bit register from a "
+         << tileBits << "-bit tile, but only " << remainingBits
+         << " readable bits remain behind its base in the "
+         << rootType.getNumElements()
+         << "-element allocation; pad the UB buffer to at least "
+         << (kVectorRegisterBits / 8) << " bytes";
+}
+
 /// A tile the register boundary can read or write: a static UB view whose extent
 /// fits one register. Any rank is allowed; a rank-2 tile is what makes a
 /// block-strided store (`vsstb`) expressible downstream.
@@ -427,6 +466,8 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         replaced.push_back(op);
         continue;
       }
+      if (failed(checkRegisterReadable(op, tile, *memref)))
+        return failure();
       Value padding = builder.create<arith::ConstantOp>(
           loc, builder.getZeroAttr(tensor.getElementType()));
       SmallVector<Value> indices(memref->getRank(), zero);

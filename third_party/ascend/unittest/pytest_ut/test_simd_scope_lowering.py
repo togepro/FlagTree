@@ -172,14 +172,26 @@ def kernel_reduce_sum(X):
 
 @triton.jit
 def kernel_interleave(X):
-    """tl.interleave is join + reshape: the flat register interleaves directly."""
-    a_buf = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
-    b_buf = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    """tl.interleave is join + reshape: the flat register interleaves directly.
+
+    The two 32-lane tiles are half a register each, so their allocations are
+    padded to one register: a contiguous load still reads a whole register.
+    """
+    a_buf = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    b_buf = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
     with tle.scope.simd():
-        a = tle.vload(a_buf)
-        b = tle.vload(b_buf)
+        a = tle.vload(tle.dsa.subview(a_buf, (0, ), (32, ), (1, )))
+        b = tle.vload(tle.dsa.subview(b_buf, (0, ), (32, ), (1, )))
         tle.vstore(o, tl.interleave(a, b))
+
+
+@triton.jit
+def kernel_subreg_tile_too_small(X):
+    """A half-register tile must have a whole register readable behind it."""
+    buf = tle.dsa.alloc((32, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        tle.vstore(buf, tle.vload(buf) * 2.0)
 
 
 @triton.jit
@@ -380,6 +392,17 @@ def test_lowering_dist_hint_forces_ave_op():
     # The hint path builds the AVE ops directly, not transfer ops.
     assert mlir.count("vector.transfer_read") == 0
     assert mlir.count("vector.transfer_write") == 0
+
+
+def test_lowering_subreg_tile_bounds(capfd):
+    """A sub-register tile whose allocation is too small is rejected.
+
+    The load reads a whole register, so a 128-byte allocation behind a 32-lane
+    tile would read past its end. The diagnostic goes to stderr.
+    """
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_subreg_tile_too_small, {"X": "*fp32"})
+    assert "readable bits remain" in capfd.readouterr().err
 
 
 def test_lowering_rejects_unsupported_ops():
