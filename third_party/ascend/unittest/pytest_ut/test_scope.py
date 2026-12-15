@@ -238,6 +238,27 @@ def kernel_scope_simd_dist(X, O):
         tle.vstore(o, v, dist="PK_B32")
 
 
+
+@triton.jit
+def kernel_scope_simd_load_dist_on_store(X, O):
+    """A load distribution is not a valid store hint."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, dist="NORM")
+
+
+@triton.jit
+def kernel_scope_simd_store_dist_on_load(X, O):
+    """A store distribution is not a valid load hint."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x, dist="NORM_B32")
+        tle.vstore(o, v)
+
+
 @triton.jit
 def kernel_scope_simd_too_wide(X, O):
     """A tile wider than one register is rejected."""
@@ -384,6 +405,23 @@ def test_scope_simd_too_wide_rejected():
     with pytest.raises((RuntimeError, CompilationError)) as ei:
         compile_kernel(kernel_scope_simd_too_wide, {"X": "*fp32", "O": "*fp32"}, {})
     assert "one SIMD register holds 2048" in str(ei.value)
+
+
+
+@pytest.mark.parametrize(
+    "kernel, operation",
+    [
+        (kernel_scope_simd_load_dist_on_store, "tile.vstore"),
+        (kernel_scope_simd_store_dist_on_load, "tile.vload"),
+    ],
+)
+def test_scope_simd_wrong_side_dist_rejected(kernel, operation, capfd):
+    """Load/store dist sets are distinct; the verifier rejects cross-side hints."""
+    with pytest.raises((RuntimeError, CompilationError)):
+        compile_kernel(kernel, {"X": "*fp32", "O": "*fp32"}, {})
+    err = capfd.readouterr().err
+    assert "unknown dist hint" in err
+    assert f"for {operation}" in err
 
 
 def test_scope_simd_bad_dist_rejected(capfd):

@@ -266,6 +266,10 @@ Notes that the sub-VL decision and the backend make necessary:
 * **`index` and `dist` are mutually exclusive** on both ops, and indexed ops require a rank-1
   tile (flatten the view first). A rank-N tile with `dist` is supported: the AVE op takes one
   zero index per memref dimension and the mask/value are flattened to the register form.
+* **A `dist` value belongs to one side.** `tle.vload` accepts only the target's load
+  distributions (`NORM`, `BRC_*`, `E2B_*`, `BLK`, `UNPK_*`, ...); `tle.vstore` accepts only
+  store distributions (`NORM_B*`, `ONEPT_*`, `PK_*`, `INTLV_*`, ...). The `tile.vload` /
+  `tile.vstore` verifiers keep the two sets separate and reject a cross-side hint.
 * **Scatter needs no `index` argument.** A strided `dst` subview is enough: the backend already
   turns a general strided `vector.transfer_write` into `ave.hir.vscatter` with a synthesized
   offset vector, and a `[≤8, one 32B block]` strided subview into `vsstb`. Keep `index` for the
@@ -290,7 +294,7 @@ Notes that the sub-VL decision and the backend make necessary:
 | V5 | the value type of `vstore` equals the tile's element type and shape — **except** the documented ONEPT form (full-register value, 1-element tile) | no implicit convert on store (TLA's `PK_*` misuse is a real bug class) |
 | V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1 tile, has the same lane count as the tile and is `i32` (16-bit data may use `i16`); `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
 | V7 | only inside `tle.scope.simd()`; no nesting; no `return` inside | as in `simd-zsm`'s code generator |
-| V8 | `dist` hint, if given, is legal for this shape/dtype/alignment (checked with the same logic as the classifier) | hint must not be able to produce wrong code |
+| V8 | `dist` hint, if given, is legal for this op side (load dists on `vload`, store dists on `vstore`) and for this shape/dtype/alignment (checked with the same logic as the classifier) | hint must not be able to produce wrong code |
 
 ### 2.4 Coverage matrix
 
@@ -927,7 +931,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 56 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 58 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 
