@@ -237,7 +237,7 @@ it forces the lowering. Nothing else in the surface API changes.
 tle.vload(src,                     # tile.buf / tile.subview, UB, <= 1 VL (sub-VL allowed)
           index=None,              # optional tensor<Lxi32> offsets -> gather (rank-1 tiles)
           *,
-          dist=None)               # optional hint: "NORM"/"DINTLV_B16"/... (P6)
+          dist=None)               # optional side-specific hint, e.g. "NORM"/"BRC_B32" (P6)
 
     -> tl.tensor                   # shape == src.shape, dtype == src.dtype, vreg-resident
 
@@ -266,21 +266,28 @@ Notes that the sub-VL decision and the backend make necessary:
 * **`index` and `dist` are mutually exclusive** on both ops, and indexed ops require a rank-1
   tile (flatten the view first). A rank-N tile with `dist` is supported: the AVE op takes one
   zero index per memref dimension and the mask/value are flattened to the register form.
+  Scatter (`vstore` with `index`) currently requires 32-bit element types with `i32` indices
+  and a tensor value; gather indices are `i32`, or `i16` for 16-bit elements. The frontend and
+  verifier reject the unsupported combinations before lowering.
 * **A `dist` value belongs to one side.** `tle.vload` accepts only the target's load
   distributions (`NORM`, `BRC_*`, `E2B_*`, `BLK`, `UNPK_*`, ...); `tle.vstore` accepts only
   store distributions (`NORM_B*`, `ONEPT_*`, `PK_*`, `INTLV_*`, ...). The `tile.vload` /
-  `tile.vstore` verifiers keep the two sets separate and reject a cross-side hint.
+  `tile.vstore` verifiers keep the two sets separate and reject a cross-side hint. The
+  `_B<width>` suffix must match the tile element width (e.g. `NORM_B8` on f32 is rejected),
+  `BRC_*`/`ONEPT_*` require a one-element tile, and the two-result `DINTLV_*` load hints are
+  rejected until the fused lowering handles both results.
 * **Scatter needs no `index` argument.** A strided `dst` subview is enough: the backend already
   turns a general strided `vector.transfer_write` into `ave.hir.vscatter` with a synthesized
   offset vector, and a `[≤8, one 32B block]` strided subview into `vsstb`. Keep `index` for the
   case where the destination really is an arbitrary element-index vector (and note that the
   `vector.scatter` op itself has no lowering, so this path would emit `ave.hir.vscatter`
   directly).
-* **ONEPT is the one shape exception.** `tle.vstore(slot, v, dist="ONEPT_B32")` takes a
-  *full-register* value and a 1-element destination; only lane 0 is written. This is necessary
-  because Triton cannot slice lane 0 out of a tensor — so for ONEPT the `dist` is not an
-  optional hint but the only way to say it. The lowering emits a full-register
-  `transfer_write` with a `pge<VL1>` mask, which the backend already maps to `ONEPT_B*`.
+* **ONEPT is the one shape exception.** `tle.vstore(slot, s)` accepts a *scalar* value
+  (e.g. a whole-tile reduction result) when the destination tile has exactly one element
+  (`[1]`, `[1,1]`, ...); only that element is written. The full-register tensor form is not
+  exposed: `tle.vstore` requires a tensor value to match the tile shape. `dist="ONEPT_B32"`
+  is optional on the scalar form; a one-element source is also recognized automatically by
+  the backend and mapped to `ONEPT_B*`.
 
 ### 2.3 Verifier rules (all static, all with their own diagnostic)
 
@@ -291,10 +298,10 @@ Notes that the sub-VL decision and the backend make necessary:
 | V3 | `numel × sizeof(T) ≤ 2048` bits (≤ one VL, P3/R1); sub-VL is allowed and needs no mask | `ave.hir.vload`'s result is one register; the tensor type bounds the observable lanes |
 | V4 | base address is 32B aligned, and each stride is a multiple of `32/sizeof(T)` — **checked statically** (const or affine modulo over loop IVs, R8), not left to the backend | avoids the unstable `vldas/vldus` path |
 | V4b | the source buffer provides a full readable VL (256 B) behind the tile base, or the selected `dist`'s read extent fits (§1.3 rule 5). Verifier checks static offsets against the `tile.alloc` shape; UB allocs are rounded to 256 B | a sub-VL tile still triggers a 256 B read; this is a UB-overflow class of bug |
-| V5 | the value type of `vstore` equals the tile's element type and shape — **except** the documented ONEPT form (full-register value, 1-element tile) | no implicit convert on store (TLA's `PK_*` misuse is a real bug class) |
-| V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1 tile, has the same lane count as the tile and is `i32` (16-bit data may use `i16`); `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
+| V5 | the value type of `vstore` equals the tile's element type and shape — **except** the scalar ONEPT form (a scalar value into a static one-element tile) | no implicit convert on store (TLA's `PK_*` misuse is a real bug class) |
+| V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1 tile and has the same shape as the result/value; gather indices are `i32` (or `i16` for 16-bit elements), scatter indices are `i32` and scatter values are 32-bit; scalar stores take no index/mask; `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
 | V7 | only inside `tle.scope.simd()`; no nesting; no `return` inside | as in `simd-zsm`'s code generator |
-| V8 | `dist` hint, if given, is legal for this op side (load dists on `vload`, store dists on `vstore`) and for this shape/dtype/alignment (checked with the same logic as the classifier) | hint must not be able to produce wrong code |
+| V8 | `dist` hint, if given, is legal for this op side, its `_B<width>` suffix matches the tile element width, `BRC_*`/`ONEPT_*` are used on one-element tiles, two-result `DINTLV_*` hints are rejected, and strided dist-hinted stores are rejected; remaining classifier shape/alignment rules still apply downstream | hint must not be able to produce invalid or wrong AVE IR |
 
 ### 2.4 Coverage matrix
 
@@ -312,7 +319,7 @@ with. `Owner` = who performs the fusion; **existing** means it works today in
 | `vlds SPLT2CHN/SPLT4CHN/BDINTLV` | `tl.reshape` + `tl.split`/`trans` | ⚠ unprobed; keep as `dist` hint only | new/optional |
 | `vlds US_B*/DS_B*` | `tl.reshape`+`broadcast` (US) / strided subview (DS) | ⚠ unprobed; hint only | optional |
 | `vsts NORM_B*` | `tle.vstore(t[i:i+L], v)` | `ave.hir.masked_store <NORM_B{dtype}>` | existing (derive dist from dtype!) |
-| `vsts ONEPT_*` | `tle.vstore(t[i:i+1], v)` (1-element tile, full-register value) | `<ONEPT_B*>` | **existing** — a 1-element source, or a `pge<VL1>`/`constant_mask[1]` mask, selects ONEPT automatically |
+| `vsts ONEPT_*` | `tle.vstore(t[i:i+1], s)` (scalar value, one-element tile; `dist` optional) | `<ONEPT_B*>` | **existing** — a one-element source selects ONEPT automatically |
 | `vsts PK_B16/B32`, `PK4_B32` | `tle.vstore(t_bf16, v_f32.to(bf16))` | `<NORM_B16>` + `functionType=PK` → `<PK_B32>` + `vdintlv` | existing (`analyze-vector-layout` + `AVEStorePattern`) |
 | `vsts INTLV_*`, `MRG2CHN/MRG4CHN` | `tl.interleave(a,b)` then `tle.vstore` | `<INTLV_B*>`, `<MRG2CHN_B*>` via layout solve | existing/partial |
 | `pld` | `tle.vload(mask_tile[i:i+32B])` where `mask_tile : !tile.buf<[256],i1,UB>` | `ave.hir.vload <NORM>` + `functionType=pb*` → `hivm.plds.b8` | **existing** store/load path; **new** = the `i1` tile type + the `pb*` attr for `L<256` (§2.5) |
@@ -373,7 +380,8 @@ with tle.scope.simd():
     v = tle.vload(x_sub)                      # vreg
     p = v > 0.0                               # tensor<64xi1> -> vcmp -> predicate register
     tle.vstore(o_sub, v, mask=p)              # ave.hir.masked_store <NORM_B32>
-    tle.vstore(slot, v, dist="ONEPT_B32")     # ave.hir.masked_store <ONEPT_B32>
+    s = tl.max(v, axis=0)                     # scalar reduction result
+    tle.vstore(slot, s, dist="ONEPT_B32")     # scalar -> one-element tile
 ```
 
 Predicate tiles only appear when the mask itself must live in UB (loaded from GM, spilled, or
@@ -660,14 +668,18 @@ last dim == one 32 B block, `strides[0] != product(lower dims)`, dtype ∈
 {i8,i16,i32,bf16,f16,f32,f8e4,f8e5}. A general (non-block) strided write instead becomes
 `ave.hir.vscatter` with a compiler-synthesized offset vector.
 
-**(e) 1-element store → ONEPT** — **already implemented**; emit a `pge<VL1>` mask (or a
-1-element source) and `transferWriteOpPattern` picks `ONEPT_B{8,16,32,64}`:
+**(e) 1-element store → ONEPT** — **already implemented**; a scalar value stored into a
+one-element tile is the shipped TLE ONEPT form (`tle.vstore(slot, s)`, optionally with
+`dist="ONEPT_B32"`):
 ```mlir
-// tle.vstore(slot, v, dist="ONEPT_B32")  =>  full-register value + VL1 predicate
-ave.hir.masked_store <ONEPT_B32> %t[%c0], %pge_vl1, %v
+// s is a scalar (e.g. a whole-tile reduction result), slot has one element
+tile.vstore %slot, %s : !tile.buf<[1], f32, UB>, f32
+// backend selects ONEPT_B32 from the one-element source (or a pge<VL1> mask)
+ave.hir.masked_store <ONEPT_B32> %slot[%c0], %mask, %v
 ```
-Note this is the one place where V5 (value shape == tile shape) must be relaxed: the value is
-a full register and only lane 0 is written, because Triton cannot slice lane 0 out of a tensor.
+Note this is the one place where V5 (value shape == tile shape) is relaxed: the value is a
+scalar and the tile is static one-element. A full-register tensor into a one-element tile is
+not accepted by the frontend or verifier.
 
 **(f) a strided `tle.vload`** has **no** existing counterpart: a permuted/strided
 `vector.transfer_read` is a hard error (`kPermutedReadNotGatheredMsg`), and the
@@ -931,7 +943,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 58 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 69 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 
@@ -994,7 +1006,7 @@ rejected separately (see §7.2).
 | `vlds(b, o, DINTLV_B16)` | `vload <DINTLV_B16>` (2 results) | – | `hivm.vldsx2…` | `tl.split(vload(...).reshape(L,2))` |
 | `vld2(b, o)` | `vload NORM ×2` + `vdintlv` | – | 2×`vldsx1`+`vdintlv` | same as DINTLV row (or unchanged) |
 | `vsts(b, o, v)` | `masked_store <NORM_B{dtype}>` | – | `hivm.vsts…` | `tle.vstore(t[o:o+L], v)` |
-| `vsts(..., ONEPT_B32)` | `masked_store <ONEPT_B32>` | – | `hivm.vsts…` | `tle.vstore(t[i:i+1], v)` (1-elem tile) |
+| `vsts(..., ONEPT_B32)` | `masked_store <ONEPT_B32>` | – | `hivm.vsts…` | `tle.vstore(t[i:i+1], s)` (scalar, 1-element tile) |
 | `vsts(..., PK_B32)` | `masked_store <PK_B32>` | `functionType=pk` (auto) | `hivm.vsts…` | `tle.vstore(bf16t, x.to(bf16))` |
 | `pld(b, o, w)` | `vload <NORM>` on i1 | `functionType=pb{8,16,32}` | `hivm.plds.b8` | `tle.vload(mask_tile[o:o+32B])` |
 | `pst(b, o, p)` | `masked_store <NORM_B8>` on i1 | `functionType=pb*` | `hivm.psts.b8` | `tle.vstore(mask_tile[o:o+32B], p)` |
@@ -1061,9 +1073,9 @@ rejected separately (see §7.2).
     `dist="NORM_B32"` default into TLE would be a silent partial-store bug for bf16/f16.
 11. `i64`: TLA's 4096-bit i64 vreg (64 lanes) is not lowerable — `AveVector` is ≤ 2048 bits and
     the lowering forces 32 lanes. Do not promise i64 support in TLE v1.
-12. `tle.vstore(slot, v, dist="ONEPT_*")` is the one place where a `dist` is semantically
-    necessary rather than a hint, because Triton cannot slice lane 0 out of a tensor. It
-    lowers to a full-register `transfer_write` + `pge<VL1>`, which already yields `ONEPT_B*`.
+12. `tle.vstore(slot, s, dist="ONEPT_*")` uses the shipped scalar-into-one-element-tile
+    form. The one-element source already selects `ONEPT_B*`; the `dist` hint is optional.
+    A full-register tensor into a one-element tile is not part of the API.
 
 ---
 

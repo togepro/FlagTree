@@ -126,6 +126,71 @@ static bool hasContiguousLayout(MemRefType type, int64_t *offsetOut = nullptr,
   return true;
 }
 
+/// Parse the element-width suffix of a distribution name (`_B8`, `_B16`,
+/// `_B32`, `_B64`). Distributions without a width suffix return nullopt.
+static std::optional<int64_t> distElementBits(StringRef dist) {
+  if (dist.ends_with("_B8"))
+    return 8;
+  if (dist.ends_with("_B16"))
+    return 16;
+  if (dist.ends_with("_B32"))
+    return 32;
+  if (dist.ends_with("_B64"))
+    return 64;
+  return std::nullopt;
+}
+
+/// `DINTLV_*` loads produce two destination registers in AVE. The hint path
+/// currently emits a single-result VFLoadOp, so these must be rejected rather
+/// than handed to a lowering that reads res1.
+static bool isMultiResultLoadDist(StringRef dist) {
+  return dist == "DINTLV_B8" || dist == "DINTLV_B16" || dist == "DINTLV_B32";
+}
+
+/// Validate a load hint before building a direct AVE op. The hint path
+/// bypasses the vector layout classifier, so at least the element-width and
+/// obvious tile-shape contracts must be checked here.
+static LogicalResult verifyLoadDistHint(Operation *op, MemRefType tileType,
+                                        StringRef dist) {
+  if (isMultiResultLoadDist(dist))
+    return op->emitOpError()
+           << "dist hint '" << dist << "' is a two-register deinterleaving "
+              "load and is not supported by the single-result hint path; use "
+              "NORM plus tl.split instead";
+  int64_t elemBits = tileType.getElementTypeBitWidth();
+  if (auto bits = distElementBits(dist))
+    if (*bits != elemBits)
+      return op->emitOpError()
+             << "dist hint '" << dist << "' requires " << *bits
+             << "-bit elements, but the tile element type is " << elemBits
+             << " bits";
+  if (dist.starts_with("BRC_") && tileType.getNumElements() != 1)
+    return op->emitOpError()
+           << "dist hint '" << dist << "' requires a one-element tile";
+  return success();
+}
+
+/// Validate a store hint before building a direct AVE op. ONEPT is a
+/// one-element store, and the direct AVE store path is contiguous only.
+static LogicalResult verifyStoreDistHint(Operation *op, MemRefType tileType,
+                                         StringRef dist) {
+  int64_t elemBits = tileType.getElementTypeBitWidth();
+  if (auto bits = distElementBits(dist))
+    if (*bits != elemBits)
+      return op->emitOpError()
+             << "dist hint '" << dist << "' requires " << *bits
+             << "-bit elements, but the tile element type is " << elemBits
+             << " bits";
+  if (dist.starts_with("ONEPT_") && tileType.getNumElements() != 1)
+    return op->emitOpError()
+           << "dist hint '" << dist << "' requires a one-element tile";
+  if (!hasContiguousLayout(tileType))
+    return op->emitOpError()
+           << "dist-hinted stores are not supported on strided tiles; use a "
+              "plain tle.vstore so the backend can choose a stride-aware store";
+  return success();
+}
+
 /// How many bits a contiguous load must be able to read behind the tile base.
 /// NORM reads a whole register; the smaller distributions read less (rule V4b,
 /// design note §1.3 rule 5). Unknown or multi-register distributions stay
@@ -134,8 +199,12 @@ static int64_t requiredLoadReadableBits(MemRefType tileType, StringAttr dist) {
   int64_t elemBits = tileType.getElementTypeBitWidth();
   if (dist) {
     StringRef value = dist.getValue();
-    if (value.starts_with("BRC_"))
-      return elemBits; // one element
+    if (value.starts_with("BRC_")) {
+      // One element; the suffix names its width, so use the wider of the tile
+      // element width and the hint width (BRC_B64 needs 64 readable bits).
+      int64_t distBits = distElementBits(value).value_or(elemBits);
+      return std::max(elemBits, distBits);
+    }
     if (value.starts_with("E2B_") || value == "BLK")
       return 32 * 8; // one 32-byte block
     if (value.starts_with("UNPK_"))
@@ -181,13 +250,16 @@ static LogicalResult checkRegisterReadable(Operation *op, Value tile,
              tileType.getElementTypeBitWidth());
   if (remainingBits >= requiredBits)
     return success();
+  int64_t tileOffsetBits =
+      tileOffset * tileType.getElementTypeBitWidth();
+  int64_t totalBytes = (tileOffsetBits + requiredBits + 7) / 8;
   return op->emitOpError()
          << "load needs " << requiredBits
          << " readable bits behind the tile base, but only " << remainingBits
          << " readable bits remain behind its base in the "
          << rootType.getNumElements()
          << "-element allocation; pad the UB buffer to at least "
-         << ((requiredBits + 7) / 8) << " bytes";
+         << totalBytes << " bytes";
 }
 
 /// A tile the register boundary can read or write: a static UB view whose extent
@@ -279,6 +351,8 @@ static LogicalResult inlineCallSite(triton::CallOp call) {
   if (!callee)
     return call.emitOpError("callee is not a tt.func");
   Region &body = callee.getBody();
+  if (body.empty())
+    return call.emitOpError("callee has no body to inline");
   Block &entry = body.front();
   for (Block &block : llvm::drop_begin(body))
     if (!block.hasNoPredecessors())
@@ -559,10 +633,10 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
               arith::ConstantOp, arith::IndexCastOp, arith::AddIOp,
               arith::MulIOp, arith::SubIOp, arith::DivUIOp, arith::RemUIOp>(op)) {
-        // The entry block keeps its originals in place. A rebuilt loop body is
-        // new, so the address/view/scalar ops it consumes must be cloned and
-        // remapped into it or the cloned consumers would reference the old
-        // body that is about to be erased.
+        // The entry block keeps its originals in place, but operand values
+        // produced by rewritten ops (a reduction, a rebuilt loop) must be
+        // remapped or these kept ops would reference erased values. A rebuilt
+        // loop body is new, so its skipped ops are cloned and mapped instead.
         if (!insertBeforeEachOp) {
           Operation *clone = op->clone();
           SmallVector<Value> clonedOperands;
@@ -574,6 +648,12 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
           for (auto [from, to] :
                llvm::zip(op->getResults(), clone->getResults()))
             registers.map(from, to);
+        } else {
+          SmallVector<Value> operands;
+          operands.reserve(op->getNumOperands());
+          for (Value operand : op->getOperands())
+            operands.push_back(registers.lookupOrDefault(operand));
+          op->setOperands(operands);
         }
         continue;
       }
@@ -641,6 +721,13 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         return op->emitOpError(
             "strided tile loads are not supported yet; copy the tile contiguously "
             "or express it as an explicit rank-1 gather");
+      if (StringAttr dist = load.getDistAttr()) {
+        auto pattern = symbolizeLoadDist(dist.getValue());
+        if (!pattern)
+          return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
+        if (failed(verifyLoadDistHint(op, *memref, dist.getValue())))
+          return failure();
+      }
       if (failed(checkRegisterReadable(op, tile, *memref, load.getDistAttr())))
         return failure();
       Value padding = builder.create<arith::ConstantOp>(
@@ -651,11 +738,11 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       // directly and bypasses the classifier. Without a hint the transfer op is
       // emitted and the AVE pipeline's layout solver picks the distribution.
       if (auto dist = load.getDistAttr()) {
-        auto read =
-            builder.create<VFLoadOp>(loc, regType, tile, ValueRange(indices));
         auto pattern = symbolizeLoadDist(dist.getValue());
         if (!pattern)
           return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
+        auto read =
+            builder.create<VFLoadOp>(loc, regType, tile, ValueRange(indices));
         read.setPattern(*pattern);
         registers.map(load.getResult(), read.getResult(0));
         replaced.push_back(op);
@@ -754,6 +841,8 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         auto pattern = symbolizeStoreDist(dist.getValue());
         if (!pattern)
           return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
+        if (failed(verifyStoreDistHint(op, *memref, dist.getValue())))
+          return failure();
         int64_t laneCount = cast<VectorType>(flatValue.getType()).getNumElements();
         VectorType flatMaskType = VectorType::get({laneCount}, builder.getI1Type());
         Value predicate = mask;
@@ -842,10 +931,16 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       if (!input)
         return op->emitOpError("reduces a tensor that is not register-resident; "
                                "bring it in with tle.vload");
+      auto sourceTensor =
+          dyn_cast<RankedTensorType>(reduce->getOperand(0).getType());
+      Type resultType = reduce->getResult(0).getType();
       auto vectorType = dyn_cast<VectorType>(input.getType());
-      if (!vectorType || vectorType.getRank() != 1 || reduce.getAxis() != 0)
-        return op->emitOpError("only a full reduction of a rank-one register is "
-                               "supported");
+      if (!sourceTensor || sourceTensor.getRank() != 1 ||
+          isa<RankedTensorType>(resultType) || reduce.getAxis() != 0 ||
+          !vectorType || vectorType.getRank() != 1)
+        return op->emitOpError(
+            "only a full reduction of a rank-one tile to a scalar is "
+            "supported; partial reductions are not implemented");
       auto combining = getCombiningKind(reduce.getSingleCombiner());
       if (!combining)
         return op->emitOpError("unsupported reduction; expected add/mul/max/min/"
@@ -956,6 +1051,8 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
 /// Rewrite the region in place: tensor ops become vector ops, the two boundary
 /// ops become transfer ops.
 static LogicalResult lowerBody(scope::ScopeOp vf) {
+  if (!vf.getRegion().hasOneBlock())
+    return vf.emitError("a SIMD scope must have a single block");
   Block &block = vf.getRegion().front();
   IRMapping registers; // logical tensor -> register vector
   SmallVector<Operation *> original;

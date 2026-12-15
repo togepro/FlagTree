@@ -218,6 +218,35 @@ def kernel_scope_bad_core_mode(x_ptr, n, BLOCK: tl.constexpr):
         pass
 
 
+
+@triton.jit
+def kernel_scope_simd_dintlv_hint(X, O):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x, dist="DINTLV_B32")
+        tle.vstore(o, v)
+
+
+@triton.jit
+def kernel_scope_simd_scalar_scatter(X, O):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x)
+        s = tl.sum(v, axis=0)
+        tle.vstore(o, s, tl.arange(0, 1))
+
+
+@triton.jit
+def kernel_scope_simd_f16_scatter(X, O):
+    x = tle.dsa.alloc((128, ), tl.float16, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((128, ), tl.float16, tle.dsa.ascend.UB)
+    with al.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, tl.arange(0, 128).to(tl.int16))
+
+
 @triton.jit
 def kernel_scope_simd_vload(X, O, N: tl.constexpr):
     """The M1 shape: tile.vload -> tensor ops -> tile.vstore inside one scope.scope."""
@@ -299,8 +328,7 @@ def test_scope_cube_mode():
     mlir = compile_kernel(kernel_scope_cube, {"x_ptr": "*fp32", "y_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
                           {"BLOCK": 256})
     assert "scope.scope" in mlir
-    # Check for cube core type attribute
-    assert "hivm.tcore_type" in mlir or "CUBE" in mlir.upper()
+    assert "hivm.tcore_type = #hivm.tcore_type<CUBE>" in mlir
 
 
 def test_scope_vector_mode():
@@ -308,8 +336,7 @@ def test_scope_vector_mode():
     mlir = compile_kernel(kernel_scope_vector, {"x_ptr": "*fp32", "y_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
                           {"BLOCK": 256})
     assert "scope.scope" in mlir
-    # Check for vector core type attribute
-    assert "hivm.tcore_type" in mlir or "VECTOR" in mlir.upper()
+    assert "hivm.tcore_type = #hivm.tcore_type<VECTOR>" in mlir
 
 
 def test_scope_disable_auto_sync():
@@ -340,7 +367,7 @@ def test_scope_attribute_spelling(kernel, expected):
     """`scope.cube()` / `scope.vector()` match the keyword form's IR."""
     mlir = compile_kernel(kernel, SCOPE_SIG, {"BLOCK": 256})
     assert "scope.scope" in mlir
-    assert expected in mlir.upper()
+    assert f"hivm.tcore_type = #hivm.tcore_type<{expected}>" in mlir
 
 
 def test_scope_attribute_spelling_matches_keyword_form():
@@ -356,7 +383,7 @@ def test_scope_attribute_spelling_extra_attr():
     """`scope.vector(disable_auto_sync=True)` keeps the other attributes."""
     mlir = compile_kernel(kernel_scope_vector_attr_extra_attr, SCOPE_SIG, {"BLOCK": 256})
     assert "hivm.disable_auto_sync" in mlir
-    assert "VECTOR" in mlir.upper()
+    assert "hivm.tcore_type = #hivm.tcore_type<VECTOR>" in mlir
 
 
 def test_scope_attribute_spelling_conflict_rejected():
@@ -422,6 +449,27 @@ def test_scope_simd_wrong_side_dist_rejected(kernel, operation, capfd):
     err = capfd.readouterr().err
     assert "unknown dist hint" in err
     assert f"for {operation}" in err
+
+
+
+def test_scope_simd_dintlv_hint_rejected(capfd):
+    """DINTLV is a two-result load; the single-result hint path must reject it."""
+    with pytest.raises((RuntimeError, CompilationError)):
+        compile_kernel(kernel_scope_simd_dintlv_hint, {"X": "*fp32", "O": "*fp32"}, {})
+    assert "two-register deinterleaving" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "kernel, match",
+    [
+        (kernel_scope_simd_scalar_scatter, "a scalar store takes no index|takes no index"),
+        (kernel_scope_simd_f16_scatter, "supports 32-bit element types only"),
+    ],
+)
+def test_scope_simd_vstore_index_validation(kernel, match):
+    """vstore index validation agrees between frontend, verifier and lowering."""
+    with pytest.raises((ValueError, CompilationError, RuntimeError), match=match):
+        compile_kernel(kernel, {"X": "*fp32", "O": "*fp32"}, {})
 
 
 def test_scope_simd_bad_dist_rejected(capfd):

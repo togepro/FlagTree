@@ -425,6 +425,99 @@ def kernel_brc_tiny_tile(X):
         tle.vstore(o, v)
 
 
+
+@triton.jit
+def kernel_partial_reduce_rank2(X):
+    """A partial reduction on a rank-N tile is rejected, not lowered as a full one."""
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        r = tl.max(v, axis=0)
+        tle.vstore(o, r)
+
+
+@triton.jit
+def kernel_scalar_after_reduce(X):
+    """Entry-block scalar arithmetic must see the rewritten reduction result."""
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.int32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        s = tl.sum(v, axis=0)
+        tle.vstore(o, s + 1)
+
+
+
+@triton.jit
+def kernel_subview_after_loop(X, O, N):
+    """A dynamic subview offset from a loop result must be remapped in place."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        idx = N
+        for _ in range(N):
+            idx = idx + 1
+        t = tle.dsa.subview(x, (idx, ), (64, ), (1, ))
+        v = tle.vload(t)
+        tle.vstore(o, v)
+
+
+@triton.jit
+def kernel_scalar_after_loop(X, N):
+    """Entry-block scalar arithmetic after a loop must use the rebuilt loop result."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        count = N
+        for _ in range(N):
+            count = count + 1
+        count2 = count + 1
+        tle.vstore(x, v, mask=tl.arange(0, 64) < count2)
+
+
+@triton.jit
+def kernel_dist_dtype_mismatch(X):
+    """A NORM_B8 store hint on an f32 tile must be rejected before AVE emission."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, dist="NORM_B8")
+
+
+@triton.jit
+def kernel_brc64_mismatch(X):
+    """BRC_B64 needs 64-bit elements; f32 must not be accepted as 32 readable bits."""
+    x = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, dist="BRC_B64")
+        tle.vstore(o, v)
+
+
+@triton.jit
+def kernel_strided_dist_store(X):
+    """A dist-hinted AVE store cannot follow a strided tile layout."""
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, 16), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        out = tle.dsa.subview(o, (0, 0), (8, 8), (1, 1))
+        tle.vstore(out, v, dist="NORM_B32")
+
+
+@triton.jit
+def kernel_ontept_scalar(X):
+    """The shipped ONEPT form is a scalar into a one-element tile."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        s = tl.max(v, axis=0)
+        tle.vstore(o, s, dist="ONEPT_B32")
+
+
 @triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
@@ -725,6 +818,59 @@ def test_lowering_brc_small_read_extent():
     """A BRC hint only reads one element, so a tiny tile is not rejected."""
     mlir = compile_and_lower(kernel_brc_tiny_tile, {"X": "*fp32"})
     assert "ave.hir.vload <BRC_B32>" in mlir
+
+
+
+def test_lowering_rejects_partial_reduce(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_partial_reduce_rank2, {"X": "*fp32"})
+    assert "partial reductions are not implemented" in capfd.readouterr().err
+
+
+def test_lowering_scalar_after_reduce():
+    mlir = compile_and_lower(kernel_scalar_after_reduce, {"X": "*fp32"})
+    assert "vector.reduction" in mlir
+    assert "arith.addi" in mlir
+    assert "tile.vstore" not in mlir
+
+
+
+def test_lowering_subview_after_loop():
+    mlir = compile_and_lower(kernel_subview_after_loop,
+                             {"X": "*fp32", "O": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "memref.subview" in mlir
+    assert "vector.transfer_read" in mlir
+
+
+def test_lowering_scalar_after_loop():
+    mlir = compile_and_lower(kernel_scalar_after_loop, {"X": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "tensor<" not in mlir
+
+
+def test_lowering_rejects_dist_dtype_mismatch(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_dist_dtype_mismatch, {"X": "*fp32"})
+    assert "requires 8-bit elements" in capfd.readouterr().err
+
+
+def test_lowering_rejects_brc64_on_f32(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_brc64_mismatch, {"X": "*fp32"})
+    assert "requires 64-bit elements" in capfd.readouterr().err
+
+
+def test_lowering_rejects_strided_dist_store(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_strided_dist_store, {"X": "*fp32"})
+    assert "dist-hinted stores are not supported on strided tiles" in capfd.readouterr().err
+
+
+def test_lowering_ontept_scalar_store():
+    mlir = compile_and_lower(kernel_ontept_scalar, {"X": "*fp32"})
+    assert "ave.hir.masked_store <ONEPT_B32>" in mlir
+    assert "vector<1xf32>" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

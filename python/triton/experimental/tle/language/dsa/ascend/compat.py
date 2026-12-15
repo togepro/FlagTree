@@ -173,16 +173,18 @@ def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _genera
         if len(dst.shape) != 1:
             raise ValueError("tle.vstore with index requires a rank-1 tile; "
                              "flatten the view first")
+        if not isinstance(value.type, tl.block_type):
+            raise ValueError("tle.vstore with index requires a tensor value; "
+                             "a scalar store takes no index")
+        if dst.dtype.primitive_bitwidth != 32:
+            raise ValueError("tle.vstore with index currently supports 32-bit "
+                             "element types only")
         if not isinstance(index, tl.tensor):
             raise TypeError(f"tle.vstore index must be a tensor, got {type(index).__name__}")
-        if isinstance(value.type, tl.block_type):
-            lanes = 1
-            for dim in dst.shape:
-                lanes *= dim
-        else:
-            lanes = 1
-        wanted_bits = 16 if dst.dtype.primitive_bitwidth == 16 else 32
-        wanted = tl.block_type(tl.int16 if wanted_bits == 16 else tl.int32, [lanes])
+        lanes = 1
+        for dim in dst.shape:
+            lanes *= dim
+        wanted = tl.block_type(tl.int32, [lanes])
         if index.type != wanted:
             raise ValueError(f"tle.vstore index type {index.type} does not match the "
                              f"tile lanes {wanted}")
