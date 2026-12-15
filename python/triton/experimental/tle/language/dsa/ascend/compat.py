@@ -85,7 +85,7 @@ def _check_vreg_tile(buf, op):
 
 
 @tl.builtin
-def vload(src, index=None, dist=None, _semantic=None, _generator=None):
+def vload(src, index=None, *, dist=None, _semantic=None, _generator=None):
     """Read one UB tile into a vector register inside ``tle.scope.simd()``.
 
     The result is a ranked tensor with the tile's shape and dtype. A plain load
@@ -135,7 +135,7 @@ def vload(src, index=None, dist=None, _semantic=None, _generator=None):
 
 
 @tl.builtin
-def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _generator=None):
+def vstore(dst, value, index=None, *, mask=None, dist=None, _semantic=None, _generator=None):
     """Write a vector register into a UB tile inside ``tle.scope.simd()``.
 
     The value must already have the tile's dtype: TLE never converts on store, so

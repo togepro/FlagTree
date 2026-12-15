@@ -60,6 +60,21 @@ def compile_and_lower(kernel, signature):
 
 
 @triton.jit
+def _combine_mul(a, b):
+    return a * b
+
+
+@triton.jit
+def _combine_and(a, b):
+    return a & b
+
+
+@triton.jit
+def _combine_or(a, b):
+    return a | b
+
+
+@triton.jit
 def kernel_add_mul(X, Y, O):
     """The design note's add_mul_bf16, as far as it can go without a device."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -609,6 +624,95 @@ def kernel_dist_bad_block_shape(X):
         tle.vstore(o, v)
 
 
+
+@triton.jit
+def kernel_reduce_mul(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.reduce(v, 0, _combine_mul))
+
+
+@triton.jit
+def kernel_reduce_and(X):
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.int32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.reduce(v, 0, _combine_and))
+
+
+@triton.jit
+def kernel_reduce_or(X):
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.int32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.reduce(v, 0, _combine_or))
+
+
+@triton.jit
+def kernel_reduce_xor(X):
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.int32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.xor_sum(v, axis=0))
+
+
+@triton.jit
+def kernel_int_reduce_max_min(X):
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    o1 = tle.dsa.alloc((1, ), tl.int32, tle.dsa.ascend.UB)
+    o2 = tle.dsa.alloc((1, ), tl.int32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o1, tl.max(v, axis=0))
+        tle.vstore(o2, tl.min(v, axis=0))
+
+
+@triton.jit
+def kernel_int_max_min(X):
+    x = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    y = tle.dsa.alloc((64, ), tl.int32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        b = tle.vload(y)
+        tle.vstore(x, tl.maximum(a, b))
+        tle.vstore(y, tl.minimum(a, b))
+
+
+@triton.jit
+def kernel_float_max_default(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    y = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        b = tle.vload(y)
+        tle.vstore(x, tl.maximum(a, b))
+
+
+@triton.jit
+def kernel_float_max_propagate(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    y = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a = tle.vload(x)
+        b = tle.vload(y)
+        tle.vstore(x, tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL))
+
+
+@triton.jit
+def kernel_rank2_ontept_scalar(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, 1), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        s = tl.max(v, axis=0)
+        tle.vstore(o, s, dist="ONEPT_B32")
+
+
 @triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
@@ -1013,6 +1117,46 @@ def test_lowering_rejects_bad_block_hint_shape(capfd):
     with pytest.raises(RuntimeError):
         compile_and_lower(kernel_dist_bad_block_shape, {"X": "*fp32"})
     assert "whole number of 32-byte blocks" in capfd.readouterr().err
+
+
+
+def test_lowering_rejects_unsupported_reduce_combiner(capfd):
+    for kernel, sig in (
+        (kernel_reduce_mul, {"X": "*fp32"}),
+        (kernel_reduce_and, {"X": "*i32"}),
+        (kernel_reduce_or, {"X": "*i32"}),
+    ):
+        with pytest.raises(RuntimeError):
+            compile_and_lower(kernel, sig)
+        assert "unsupported reduction" in capfd.readouterr().err
+
+
+def test_lowering_reduce_xor_and_int_max_min():
+    mlir = compile_and_lower(kernel_reduce_xor, {"X": "*i32"})
+    assert "vector.reduction <xor>" in mlir
+
+    mlir = compile_and_lower(kernel_int_reduce_max_min, {"X": "*i32"})
+    assert "vector.reduction <maxsi>" in mlir
+    assert "vector.reduction <minsi>" in mlir
+
+
+def test_lowering_elementwise_integer_and_float_max_min(capfd):
+    mlir = compile_and_lower(kernel_int_max_min, {"X": "*i32"})
+    assert "arith.maxsi" in mlir
+    assert "arith.minsi" in mlir
+
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_float_max_default, {"X": "*fp32"})
+    assert "maxnumf/minnumf is not supported" in capfd.readouterr().err
+
+    mlir = compile_and_lower(kernel_float_max_propagate, {"X": "*fp32"})
+    assert "arith.maximumf" in mlir
+
+
+def test_lowering_rank2_one_element_ontept_scalar():
+    mlir = compile_and_lower(kernel_rank2_ontept_scalar, {"X": "*fp32"})
+    assert "ave.hir.masked_store <ONEPT_B32>" in mlir
+    assert "memref<1x1xf32" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

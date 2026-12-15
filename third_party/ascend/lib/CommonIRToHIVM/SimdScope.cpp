@@ -74,7 +74,8 @@ static bool isRegisterElementwise(Operation *op) {
              arith::ShRSIOp, arith::ExtFOp, arith::TruncFOp,
              arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
              arith::FPToSIOp, arith::FPToUIOp, arith::UIToFPOp, arith::SelectOp,
-             arith::CmpFOp, arith::CmpIOp>(op) ||
+             arith::CmpFOp, arith::CmpIOp, arith::MaxSIOp, arith::MaxUIOp,
+             arith::MinSIOp, arith::MinUIOp>(op) ||
          // Exactly the math ops ArithToHIVMAVE turns into a register op.
          isa<math::SqrtOp, math::RsqrtOp, math::ExpOp, math::LogOp, math::AbsFOp,
              math::AbsIOp, math::RoundOp, math::FmaOp>(op);
@@ -442,8 +443,6 @@ static void markVectorFunction(scope::ScopeOp vf) {
 static std::optional<vector::CombiningKind> getCombiningKind(Operation *combiner) {
   if (isa<arith::AddFOp, arith::AddIOp>(combiner))
     return vector::CombiningKind::ADD;
-  if (isa<arith::MulFOp, arith::MulIOp>(combiner))
-    return vector::CombiningKind::MUL;
   if (isa<arith::MaxNumFOp>(combiner))
     return vector::CombiningKind::MAXNUMF;
   if (isa<arith::MinNumFOp>(combiner))
@@ -460,10 +459,6 @@ static std::optional<vector::CombiningKind> getCombiningKind(Operation *combiner
     return vector::CombiningKind::MINSI;
   if (isa<arith::MinUIOp>(combiner))
     return vector::CombiningKind::MINUI;
-  if (isa<arith::AndIOp>(combiner))
-    return vector::CombiningKind::AND;
-  if (isa<arith::OrIOp>(combiner))
-    return vector::CombiningKind::OR;
   if (isa<arith::XOrIOp>(combiner))
     return vector::CombiningKind::XOR;
   return std::nullopt;
@@ -1104,8 +1099,9 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
             "supported; partial reductions are not implemented");
       auto combining = getCombiningKind(reduce.getSingleCombiner());
       if (!combining)
-        return op->emitOpError("unsupported reduction; expected add/mul/max/min/"
-                               "and/or/xor");
+        return op->emitOpError(
+            "unsupported reduction; expected add/max/min/xor (mul/and/or are "
+            "not lowered by the AVE reduction pipeline)");
       Value reduced = builder.create<vector::ReductionOp>(loc, *combining, input);
       registers.map(reduce->getResult(0), reduced);
       replaced.push_back(op);
@@ -1156,6 +1152,11 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       continue;
     }
 
+    if (isa<arith::MaxNumFOp, arith::MinNumFOp>(op))
+      return op->emitOpError(
+          "maxnumf/minnumf is not supported by the AVE register lowering; use "
+          "tl.maximum/minimum(..., propagate_nan=tl.PropagateNan.ALL) or "
+          "tl.where");
     if (!isRegisterElementwise(op))
       return op->emitOpError("unsupported operation in a SIMD scope");
 

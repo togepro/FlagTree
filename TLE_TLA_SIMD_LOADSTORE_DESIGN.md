@@ -287,6 +287,18 @@ Notes that the sub-VL decision and the backend make necessary:
   register (i16 indices for 16-bit elements, i32 otherwise). 8-bit and sub-register gathers
   are rejected until the gather lowering supports them; rank-1 indexed tiles must also be
   contiguous (stride 1), since hardware gather/scatter indices are linear element offsets.
+* **Reductions and max/min.** The AVE reduction pipeline lowers `add`, `max`, `min`, and
+  `xor` combiners (plus the signed/unsigned and NaN-propagating variants). `mul`/`and`/`or`
+  reductions (`tl.prod` or custom bitwise reducers) are rejected instead of emitting an
+  unsupported `vector.reduction`. Integer elementwise `tl.maximum`/`tl.minimum` lower to
+  `maxsi`/`maxui`/`minsi`/`minui`; default floating-point forms emit `maxnumf`/`minnumf`,
+  which the AVE register lowering does not implement, so they are rejected with a
+  diagnostic — use `propagate_nan=tl.PropagateNan.ALL` (`maximumf`/`minimumf`) or
+  `tl.where`.
+* **`vf_mode` is internal.** `tle.scope(core_mode="vector", vf_mode="simd")` is rejected;
+  the SIMD marker pair is only produced by `tle.scope.simd()` / `tle.scope("simd")` after
+  the full SIMD-scope validation. The public optional arguments of `tle.vload`/`tle.vstore`
+  after `index` are keyword-only, matching the signature block above.
 * **Scatter needs no `index` argument.** A strided `dst` subview is enough: the backend already
   turns a general strided `vector.transfer_write` into `ave.hir.vscatter` with a synthesized
   offset vector, and a `[≤8, one 32B block]` strided subview into `vsstb`. Keep `index` for the
@@ -956,7 +968,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 82 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 87 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 

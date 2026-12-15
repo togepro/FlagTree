@@ -108,6 +108,9 @@ def _resolve_scope_mode(context_expr):
     for keyword in context_expr.keywords:
         if keyword.arg is None:
             raise ValueError("scope() does not accept **kwargs")
+        if keyword.arg == "vf_mode":
+            raise ValueError("vf_mode is internal to tle.scope.simd() and is "
+                             "not accepted as a scope argument")
         if keyword.arg == "core_mode":
             if not (isinstance(keyword.value, ast.Constant)
                     and isinstance(keyword.value.value, str)):

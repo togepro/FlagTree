@@ -248,6 +248,13 @@ def kernel_scope_simd_f16_scatter(X, O):
 
 
 
+
+@triton.jit
+def kernel_scope_vf_mode_bypass(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope(core_mode="vector", vf_mode="simd"):
+        pass
+
+
 @triton.jit
 def kernel_scope_core_mode_simd(x_ptr, n, BLOCK: tl.constexpr):
     with al.scope(core_mode="simd"):
@@ -515,6 +522,13 @@ def test_scope_simd_vstore_index_validation(kernel, match):
     with pytest.raises((ValueError, CompilationError, RuntimeError), match=match):
         compile_kernel(kernel, {"X": "*fp32", "O": "*fp32"}, {})
 
+
+
+
+def test_scope_vf_mode_kwarg_rejected():
+    with pytest.raises((CompilationError, ValueError), match="vf_mode is internal"):
+        compile_kernel(kernel_scope_vf_mode_bypass, {"x_ptr": "*fp32", "n": "i32"},
+                       {"BLOCK": 256})
 
 
 def test_scope_core_mode_simd_rejected():
