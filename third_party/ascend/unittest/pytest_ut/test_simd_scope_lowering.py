@@ -227,6 +227,17 @@ def kernel_dist_hint(X):
 
 
 @triton.jit
+def kernel_scatter(X):
+    """An indexed store scatters value lane i to element index[i]."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        idx = tl.arange(0, 64)
+        tle.vstore(o, v, idx)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -403,6 +414,14 @@ def test_lowering_subreg_tile_bounds(capfd):
     with pytest.raises(RuntimeError):
         compile_and_lower(kernel_subreg_tile_too_small, {"X": "*fp32"})
     assert "readable bits remain" in capfd.readouterr().err
+
+
+def test_lowering_scatter():
+    """An indexed store lowers to the AVE scatter (vector.scatter has no pattern)."""
+    mlir = compile_and_lower(kernel_scatter, {"X": "*fp32"})
+    assert "ave.hir.vscatter" in mlir
+    assert "vector.transfer_write" not in mlir
+    assert "vector.scatter" not in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

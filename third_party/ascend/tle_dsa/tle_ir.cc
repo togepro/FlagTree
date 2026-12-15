@@ -495,15 +495,17 @@ void init_tle_dsa_ir(py::module &&m) {
       .def(
           "create_tile_vstore",
           [](TritonOpBuilder &self, Value dst, Value value,
-             std::optional<Value> mask, std::optional<std::string> dist) {
+             std::optional<Value> index, std::optional<Value> mask,
+             std::optional<std::string> dist) {
             StringAttr distAttr;
             if (dist)
               distAttr = self.getBuilder().getStringAttr(*dist);
             self.create<mlir::triton::tile::VStoreOp>(
-                dst, value, mask.value_or(Value()), distAttr);
+                dst, value, index.value_or(Value()), mask.value_or(Value()),
+                distAttr);
           },
-          py::arg("dst"), py::arg("value"), py::arg("mask") = py::none(),
-          py::arg("dist") = py::none())
+          py::arg("dst"), py::arg("value"), py::arg("index") = py::none(),
+          py::arg("mask") = py::none(), py::arg("dist") = py::none())
       // tile.alloc — result type carries the memory space; pass it as the
       // $space attr
       .def("create_tile_alloc",

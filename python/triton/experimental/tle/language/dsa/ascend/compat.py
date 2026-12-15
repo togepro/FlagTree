@@ -123,7 +123,7 @@ def vload(src, index=None, dist=None, _semantic=None, _generator=None):
 
 
 @tl.builtin
-def vstore(dst, value, dist=None, mask=None, _semantic=None, _generator=None):
+def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _generator=None):
     """Write a vector register into a UB tile inside ``tle.scope.simd()``.
 
     The value must already have the tile's dtype: TLE never converts on store, so
@@ -159,9 +159,26 @@ def vstore(dst, value, dist=None, mask=None, _semantic=None, _generator=None):
         if mask.type != wanted:
             raise ValueError(f"tle.vstore mask type {mask.type} does not match the tile "
                              f"lanes {wanted}")
-    _semantic.builder.create_tile_vstore(dst.handle, value.handle,
-                                         None if mask is None else mask.handle,
-                                         _unwrap_if_constexpr(dist))
+    index = _unwrap_if_constexpr(index)
+    if index is not None:
+        if not isinstance(index, tl.tensor):
+            raise TypeError(f"tle.vstore index must be a tensor, got {type(index).__name__}")
+        if isinstance(value.type, tl.block_type):
+            lanes = 1
+            for dim in dst.shape:
+                lanes *= dim
+        else:
+            lanes = 1
+        wanted_bits = 16 if dst.dtype.primitive_bitwidth == 16 else 32
+        wanted = tl.block_type(tl.int16 if wanted_bits == 16 else tl.int32, [lanes])
+        if index.type != wanted:
+            raise ValueError(f"tle.vstore index type {index.type} does not match the "
+                             f"tile lanes {wanted}")
+    _semantic.builder.create_tile_vstore(
+        dst.handle, value.handle,
+        None if index is None else index.handle,
+        None if mask is None else mask.handle,
+        _unwrap_if_constexpr(dist))
 
 
 def is_builtin(fn) -> bool:

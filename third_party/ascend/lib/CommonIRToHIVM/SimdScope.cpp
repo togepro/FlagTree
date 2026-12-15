@@ -539,6 +539,34 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       }
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
       SmallVector<Value> indices(memref->getRank(), zero);
+      // An indexed store is a scatter: value lane i goes to element index[i],
+      // through the AVE op because the vector dialect's scatter has no lowering.
+      if (Value logicalIndex = store.getIndex()) {
+        if (store.getDistAttr())
+          return op->emitOpError("a dist hint cannot be combined with an indexed store");
+        Value indexVector = registers.lookupOrNull(logicalIndex);
+        if (!indexVector)
+          return op->emitOpError("scatters with an index that is not register-resident; "
+                                 "bring it in with tle.vload");
+        auto flatType = dyn_cast<VectorType>(flatValue.getType());
+        if (!flatType || flatType.getElementTypeBitWidth() != 32)
+          return op->emitOpError("scatter supports 32-bit element types on Ascend 950");
+        int64_t laneCount = flatType.getNumElements();
+        if (laneCount * 32 != kVectorRegisterBits)
+          return op->emitOpError("scatter requires a full register of data");
+        VectorType predicateType = VectorType::get({laneCount}, builder.getI1Type());
+        if (indexVector.getType() != VectorType::get({laneCount}, builder.getI32Type()))
+          return op->emitOpError("scatter expects i32 lane indices for a 32-bit element");
+        Value predicate = mask;
+        if (!predicate)
+          predicate = builder.create<VFPgeOp>(
+              loc, predicateType, PgePatternAttr::get(builder.getContext(), PgePattern::ALL));
+        else if (predicate.getType() != predicateType)
+          predicate = builder.create<vector::ShapeCastOp>(loc, predicateType, predicate);
+        builder.create<VFScatterOp>(loc, tile, indices, indexVector, predicate, flatValue);
+        replaced.push_back(op);
+        continue;
+      }
       SmallVector<bool> inBounds(tileVecType.getRank(), true);
       // A `dist` hint forces the hardware distribution, so the AVE op is built
       // directly (the vector dialect has nowhere to put one) with the flat
