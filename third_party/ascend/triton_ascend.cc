@@ -30,6 +30,7 @@
 #include "ascend/include/DynamicCVPipeline/Passes.h"
 
 #include "ascend/include/CommonIRToHIVM/Passes.h"
+#include "ascend/include/CommonIRToHIVM/SimdScopeUtils.h"
 #include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
@@ -69,13 +70,9 @@ using namespace mlir;
 
 void init_triton_ascend_passes_ttir(py::module &&m) {
   m.def("has_simd_scope", [](ModuleOp mod) {
-    // A SIMD scope is a plain scope.scope marked (tcore_type=VECTOR,
-    // vf_mode=SIMD); see tle.scope.simd() in the frontend.
+    // Share the exact marker matcher with the CommonIRToHIVM lowering.
     return mod.walk([](scope::ScopeOp op) {
-      auto core = op->getAttrOfType<hivm::TCoreTypeAttr>("hivm.tcore_type");
-      auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
-      if (core && core.getTcoretype() == hivm::TCoreType::VECTOR &&
-          mode && mode.getValue() == hivm::VFMode::SIMD)
+      if (mlir::triton::simd_scope::isSimdScope(op))
         return WalkResult::interrupt();
       return WalkResult::advance();
     }).wasInterrupted();
