@@ -105,7 +105,13 @@ def vload(src, index=None, dist=None, _semantic=None, _generator=None):
         raise ValueError("tle.vload requires tle.scope.simd()")
     _check_vreg_tile(src, "tle.vload")
     index = _unwrap_if_constexpr(index)
+    dist = _unwrap_if_constexpr(dist)
     if index is not None:
+        if dist is not None:
+            raise ValueError("tle.vload cannot combine index with dist")
+        if len(src.shape) != 1:
+            raise ValueError("tle.vload with index requires a rank-1 tile; "
+                             "flatten the view first")
         if not isinstance(index, tl.tensor):
             raise TypeError(f"tle.vload index must be a tensor, got {type(index).__name__}")
         lanes = 1
@@ -118,7 +124,7 @@ def vload(src, index=None, dist=None, _semantic=None, _generator=None):
                              f"tile lanes {wanted}")
     ty = tl.block_type(src.dtype, list(src.shape))
     handle = _semantic.builder.create_tile_vload(
-        src.handle, None if index is None else index.handle, _unwrap_if_constexpr(dist))
+        src.handle, None if index is None else index.handle, dist)
     return tl.tensor(handle, ty)
 
 
@@ -160,7 +166,13 @@ def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _genera
             raise ValueError(f"tle.vstore mask type {mask.type} does not match the tile "
                              f"lanes {wanted}")
     index = _unwrap_if_constexpr(index)
+    dist = _unwrap_if_constexpr(dist)
     if index is not None:
+        if dist is not None:
+            raise ValueError("tle.vstore cannot combine index with dist")
+        if len(dst.shape) != 1:
+            raise ValueError("tle.vstore with index requires a rank-1 tile; "
+                             "flatten the view first")
         if not isinstance(index, tl.tensor):
             raise TypeError(f"tle.vstore index must be a tensor, got {type(index).__name__}")
         if isinstance(value.type, tl.block_type):
@@ -178,7 +190,7 @@ def vstore(dst, value, index=None, dist=None, mask=None, _semantic=None, _genera
         dst.handle, value.handle,
         None if index is None else index.handle,
         None if mask is None else mask.handle,
-        _unwrap_if_constexpr(dist))
+        dist)
 
 
 def is_builtin(fn) -> bool:

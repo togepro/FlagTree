@@ -72,8 +72,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     // A SIMD scope is a plain scope.scope marked (tcore_type=VECTOR,
     // vf_mode=SIMD); see tle.scope.simd() in the frontend.
     return mod.walk([](scope::ScopeOp op) {
+      auto core = op->getAttrOfType<hivm::TCoreTypeAttr>("hivm.tcore_type");
       auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
-      if (mode && mode.getValue() == hivm::VFMode::SIMD)
+      if (core && core.getTcoretype() == hivm::TCoreType::VECTOR &&
+          mode && mode.getValue() == hivm::VFMode::SIMD)
         return WalkResult::interrupt();
       return WalkResult::advance();
     }).wasInterrupted();

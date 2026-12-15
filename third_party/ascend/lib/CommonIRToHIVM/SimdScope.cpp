@@ -14,9 +14,10 @@
 // Everything after that is the shared AVE pipeline: convert-vector-to-hivmave
 // turns the transfer ops into ave.hir.vload/masked_store and classifies the
 // distribution, analyze-vector-layout + ave-normalize-ops materialise it, and
-// convert-hivmave-to-ave-intrin emits the hardware instructions. This pass
-// therefore never builds an AVE op itself, except the one thing the generic
-// pipeline cannot infer: the VST->VLD memory barrier.
+// convert-hivmave-to-ave-intrin emits the hardware instructions. The pass emits
+// ave.hir.* directly only where the vector dialect cannot express the intent:
+// forced `dist` hints, element scatter (vector.scatter has no AVE pattern), and
+// the VST->VLD memory barrier.
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
@@ -38,10 +39,12 @@ using namespace mlir::hivmave;
 /// Total bits of one SIMD vector register (hivm::util::VL_BITS).
 constexpr int64_t kVectorRegisterBits = 2048;
 
-/// True when `op` is a scope.scope carrying the frontend's SIMD marker.
+/// True when `op` is a scope.scope carrying the frontend's SIMD marker pair.
 static bool isSimdScope(scope::ScopeOp op) {
+  auto core = op->getAttrOfType<hivm::TCoreTypeAttr>("hivm.tcore_type");
   auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
-  return mode && mode.getValue() == hivm::VFMode::SIMD;
+  return core && core.getTcoretype() == hivm::TCoreType::VECTOR &&
+         mode && mode.getValue() == hivm::VFMode::SIMD;
 }
 
 /// The register type for a logical tile: one flat vector, lanes in tile order.
@@ -96,16 +99,66 @@ static Value getRootBuffer(Value memref) {
 }
 
 
+/// True when the memref's elements are laid out contiguously in row-major order
+/// (the identity of the linear address space a flat register accesses). Size-1
+/// dimensions are ignored because their stride does not affect the element set.
+/// A dynamic stride on a non-unit dimension makes the layout unprovable.
+static bool hasContiguousLayout(MemRefType type, int64_t *offsetOut = nullptr,
+                                bool *offsetStaticOut = nullptr) {
+  SmallVector<int64_t> strides;
+  int64_t offset = 0;
+  if (failed(type.getStridesAndOffset(strides, offset)))
+    return false;
+  bool offsetStatic = !ShapedType::isDynamic(offset);
+  if (offsetOut)
+    *offsetOut = offsetStatic ? offset : 0;
+  if (offsetStaticOut)
+    *offsetStaticOut = offsetStatic;
+  int64_t expected = 1;
+  for (int64_t i = type.getRank() - 1; i >= 0; --i) {
+    int64_t size = type.getDimSize(i);
+    if (size == 1)
+      continue;
+    if (ShapedType::isDynamic(strides[i]) || strides[i] != expected)
+      return false;
+    expected *= size;
+  }
+  return true;
+}
+
+/// How many bits a contiguous load must be able to read behind the tile base.
+/// NORM reads a whole register; the smaller distributions read less (rule V4b,
+/// design note §1.3 rule 5). Unknown or multi-register distributions stay
+/// conservative.
+static int64_t requiredLoadReadableBits(MemRefType tileType, StringAttr dist) {
+  int64_t elemBits = tileType.getElementTypeBitWidth();
+  if (dist) {
+    StringRef value = dist.getValue();
+    if (value.starts_with("BRC_"))
+      return elemBits; // one element
+    if (value.starts_with("E2B_") || value == "BLK")
+      return 32 * 8; // one 32-byte block
+    if (value.starts_with("UNPK_"))
+      return kVectorRegisterBits / 2; // 128 bytes
+    if (value == "UNPK4_B8")
+      return kVectorRegisterBits / 4; // 64 bytes
+  }
+  return kVectorRegisterBits;
+}
+
 /// A contiguous load reads a whole register even when the tile is narrower: the
 /// backend coerces the vector to VL_BITS / elemBits lanes before emitting `vlds`,
 /// and a load has no predicate to gate the extra bytes. A sub-register tile is
-/// therefore only safe when one whole register is readable behind its base. That
-/// is provable when the tile offset and the root allocation are static; a dynamic
-/// offset stays a documented contract (rule V4b).
+/// therefore only safe when the load's read extent is readable behind its base.
+/// That is provable when the tile offset and the root allocation are static
+/// contiguous layouts; a dynamic offset stays a documented contract (rule V4b).
 static LogicalResult checkRegisterReadable(Operation *op, Value tile,
-                                           MemRefType tileType) {
+                                           MemRefType tileType, StringAttr dist) {
   int64_t tileBits = tileType.getNumElements() * tileType.getElementTypeBitWidth();
   if (tileBits >= kVectorRegisterBits)
+    return success();
+  int64_t requiredBits = requiredLoadReadableBits(tileType, dist);
+  if (requiredBits <= 0 || tileBits >= requiredBits)
     return success();
   SmallVector<int64_t> tileStrides;
   int64_t tileOffset = 0;
@@ -116,22 +169,25 @@ static LogicalResult checkRegisterReadable(Operation *op, Value tile,
   auto rootType = dyn_cast<MemRefType>(root.getType());
   if (!rootType || !rootType.hasStaticShape())
     return success();
-  SmallVector<int64_t> rootStrides;
   int64_t rootOffset = 0;
-  if (failed(rootType.getStridesAndOffset(rootStrides, rootOffset)) ||
-      rootOffset != 0)
+  bool rootOffsetStatic = false;
+  // Without a contiguous, zero-based root layout the linear offset arithmetic
+  // below is not meaningful; leave it to the dynamic contract.
+  if (!hasContiguousLayout(rootType, &rootOffset, &rootOffsetStatic) ||
+      !rootOffsetStatic || rootOffset != 0)
     return success();
-  int64_t remainingBits =
-      (rootType.getNumElements() - tileOffset) * tileType.getElementTypeBitWidth();
-  if (remainingBits >= kVectorRegisterBits)
+  int64_t remainingBits = std::max<int64_t>(
+      0, (rootType.getNumElements() - tileOffset) *
+             tileType.getElementTypeBitWidth());
+  if (remainingBits >= requiredBits)
     return success();
   return op->emitOpError()
-         << "reads a whole " << kVectorRegisterBits << "-bit register from a "
-         << tileBits << "-bit tile, but only " << remainingBits
+         << "load needs " << requiredBits
+         << " readable bits behind the tile base, but only " << remainingBits
          << " readable bits remain behind its base in the "
          << rootType.getNumElements()
          << "-element allocation; pad the UB buffer to at least "
-         << (kVectorRegisterBits / 8) << " bytes";
+         << ((requiredBits + 7) / 8) << " bytes";
 }
 
 /// A tile the register boundary can read or write: a static UB view whose extent
@@ -260,34 +316,122 @@ static LogicalResult inlineCallsInScope(scope::ScopeOp vf) {
 /// barrier: the vector pipe does not order UB traffic for us. `ave-process-membar`
 /// only lowers barriers, it does not discover them, and a TLE user has no
 /// vocabulary for VST_VLD, so the pass inserts it.
-static void insertStoreLoadBarriers(Block &block, OpBuilder &builder) {
-  struct Access {
-    Operation *op;
-    Value root;
-    bool isWrite;
-  };
-  SmallVector<Access> accesses;
-  for (Operation &op : block) {
-    if (auto write = dyn_cast<vector::TransferWriteOp>(op))
-      accesses.push_back({&op, getRootBuffer(write.getBase()), true});
-    else if (auto read = dyn_cast<vector::TransferReadOp>(op))
-      accesses.push_back({&op, getRootBuffer(read.getBase()), false});
+///
+/// Both memory-op families count: the MLIR transfer/gather ops and the AVE ops
+/// the pass builds directly (dist hints, scatter). The walk follows structured
+/// control flow: writes before a loop reach loads in its body, writes in a loop
+/// body reach the next iteration's loads (back-edge) and code after the loop,
+/// and any other region-bearing op is treated conservatively as writing all
+/// buffers touched in any of its regions.
+struct UBAccess {
+  Operation *op;
+  Value root;
+  bool isWrite;
+};
+
+static std::optional<UBAccess> getUBAccess(Operation *op) {
+  Value base;
+  bool isWrite = false;
+  if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
+    base = write.getBase();
+    isWrite = true;
+  } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
+    base = read.getBase();
+  } else if (auto gather = dyn_cast<vector::GatherOp>(op)) {
+    base = gather.getBase();
+  } else if (auto load = dyn_cast<VFLoadOp>(op)) {
+    base = load.getBase();
+  } else if (auto store = dyn_cast<VFMaskedStoreOp>(op)) {
+    base = store.getBase();
+    isWrite = true;
+  } else if (auto store = dyn_cast<VFScatterOp>(op)) {
+    base = store.getBase();
+    isWrite = true;
+  } else if (auto store = dyn_cast<VFStoreWithStrideOp>(op)) {
+    base = store.getBase();
+    isWrite = true;
+  } else {
+    return std::nullopt;
   }
-  for (size_t index = 0; index < accesses.size(); ++index) {
-    const Access &access = accesses[index];
-    if (access.isWrite)
+  return UBAccess{op, getRootBuffer(base), isWrite};
+}
+
+static void collectRegionWrites(Region &region,
+                                SmallPtrSetImpl<Value> &writes) {
+  region.walk([&](Operation *op) {
+    if (auto access = getUBAccess(op))
+      if (access->isWrite)
+        writes.insert(access->root);
+  });
+}
+
+static void insertBarriersInRegion(Region &region,
+                                   SmallPtrSetImpl<Value> &written);
+
+static void insertBarriersInBlock(Block &block,
+                                  SmallPtrSetImpl<Value> &written) {
+  for (Operation &op : llvm::make_early_inc_range(block)) {
+    if (auto access = getUBAccess(&op)) {
+      if (access->isWrite) {
+        written.insert(access->root);
+      } else if (written.contains(access->root)) {
+        OpBuilder builder(&op);
+        builder.setInsertionPoint(&op);
+        auto kind = builder.create<arith::ConstantOp>(
+            op.getLoc(), builder.getI32Type(),
+            builder.getI32IntegerAttr(1 /* VST_VLD */));
+        builder.create<VFMemBarOp>(op.getLoc(), kind);
+        // One VST_VLD barrier orders all earlier vector stores against every
+        // following vector load, so no root remains visibly stale after it.
+        written.clear();
+      }
+    }
+    if (op.getNumRegions() == 0)
       continue;
-    bool aliased = false;
-    for (size_t prev = 0; prev < index && !aliased; ++prev)
-      aliased = accesses[prev].isWrite && accesses[prev].root == access.root;
-    if (!aliased)
+    if (auto forOp = dyn_cast<scf::ForOp>(&op)) {
+      SmallPtrSet<Value, 8> bodyWrites;
+      collectRegionWrites(forOp->getRegion(0), bodyWrites);
+      // A write anywhere in the loop body may reach a read at the top of the
+      // next iteration (or a read in a later iteration), so include the body's
+      // writes in the incoming state while analysing the body.
+      SmallPtrSet<Value, 8> bodyIncoming;
+      for (Value value : written)
+        bodyIncoming.insert(value);
+      for (Value value : bodyWrites)
+        bodyIncoming.insert(value);
+      insertBarriersInRegion(forOp->getRegion(0), bodyIncoming);
+      // Exiting the loop leaves any body write possibly done.
+      for (Value value : bodyWrites)
+        written.insert(value);
       continue;
-    builder.setInsertionPoint(access.op);
-    auto kind = builder.create<arith::ConstantOp>(
-        access.op->getLoc(), builder.getI32Type(),
-        builder.getI32IntegerAttr(1 /* VST_VLD */));
-    builder.create<VFMemBarOp>(access.op->getLoc(), kind);
+    }
+    // Branches / unknown structured control flow: conservatively assume a
+    // write in any region may be visible in every region and after the op.
+    SmallPtrSet<Value, 8> regionWrites;
+    for (Region &region : op.getRegions())
+      collectRegionWrites(region, regionWrites);
+    for (Region &region : op.getRegions()) {
+      SmallPtrSet<Value, 8> incoming;
+      for (Value value : written)
+        incoming.insert(value);
+      for (Value value : regionWrites)
+        incoming.insert(value);
+      insertBarriersInRegion(region, incoming);
+    }
+    for (Value value : regionWrites)
+      written.insert(value);
   }
+}
+
+static void insertBarriersInRegion(Region &region,
+                                   SmallPtrSetImpl<Value> &written) {
+  for (Block &block : region)
+    insertBarriersInBlock(block, written);
+}
+
+static void insertStoreLoadBarriers(Block &block) {
+  SmallPtrSet<Value, 8> written;
+  insertBarriersInBlock(block, written);
 }
 
 /// A logical tensor constant becomes a register constant. It is materialised
@@ -326,22 +470,23 @@ static LogicalResult lowerFor(OpBuilder &builder, scf::ForOp forOp,
                               IRMapping &registers) {
   SmallVector<Value> inits;
   for (Value init : forOp.getInitArgs()) {
+    Value mapped = registers.lookupOrNull(init);
     if (isa<RankedTensorType>(init.getType())) {
-      Value mapped = registers.lookupOrNull(init);
       if (!mapped)
         return forOp.emitOpError()
                << "loop-carried tensor is not register-resident; bring it in "
                   "with tle.vload";
       inits.push_back(mapped);
     } else {
-      inits.push_back(init);
+      inits.push_back(mapped ? mapped : init);
     }
   }
 
   bool ok = true;
   auto newFor = builder.create<scf::ForOp>(
-      forOp.getLoc(), forOp.getLowerBound(), forOp.getUpperBound(),
-      forOp.getStep(), inits,
+      forOp.getLoc(), registers.lookupOrDefault(forOp.getLowerBound()),
+      registers.lookupOrDefault(forOp.getUpperBound()),
+      registers.lookupOrDefault(forOp.getStep()), inits,
       [&](OpBuilder &bodyBuilder, Location, Value inductionVar,
           ValueRange iterArgs) {
         IRMapping inner = registers;
@@ -359,28 +504,29 @@ static LogicalResult lowerFor(OpBuilder &builder, scf::ForOp forOp,
           ok = false;
           return;
         }
-        insertStoreLoadBarriers(*bodyBuilder.getBlock(), bodyBuilder);
         bodyBuilder.setInsertionPointToEnd(bodyBuilder.getBlock());
 
         auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
         SmallVector<Value> yields;
         for (Value operand : yield.getResults()) {
-          if (!isa<RankedTensorType>(operand.getType())) {
-            yields.push_back(operand);
-            continue;
-          }
           Value mapped = inner.lookupOrNull(operand);
-          if (!mapped) {
-            yield.emitOpError("yields a tensor that is not register-resident");
-            ok = false;
-            return;
+          if (isa<RankedTensorType>(operand.getType())) {
+            if (!mapped) {
+              yield.emitOpError("yields a tensor that is not register-resident");
+              ok = false;
+              return;
+            }
+            yields.push_back(mapped);
+          } else {
+            yields.push_back(mapped ? mapped : operand);
           }
-          yields.push_back(mapped);
         }
         bodyBuilder.create<scf::YieldOp>(yield.getLoc(), yields);
       });
   if (!ok)
     return failure();
+  // Keep loop attributes (e.g. unroll/pipeline hints) on the rebuilt op.
+  newFor->setAttrs(forOp->getAttrs());
   for (auto [from, to] : llvm::zip(forOp.getResults(), newFor.getResults()))
     registers.map(from, to);
   return success();
@@ -401,16 +547,36 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
     Location loc = op->getLoc();
 
     // Ops that carry no tensor value are left alone: address arithmetic, views
-    // and scalar constants. A store has no result and a reduction produces a
-    // scalar; both are rewritten below, so they are not "left alone".
+    // and scalar constants. A store has no result, a loop may have no result,
+    // and a reduction produces a scalar; all are handled below, so they are not
+    // "left alone".
     bool hasTensorResult = llvm::any_of(op->getResultTypes(), [](Type type) {
       return isa<RankedTensorType>(type);
     });
-    if (!hasTensorResult && !isa<tile::VStoreOp, triton::ReduceOp>(op)) {
+    bool isControlFlow = isa<scf::ForOp>(op);
+    if (!hasTensorResult &&
+        !isa<tile::VStoreOp, triton::ReduceOp>(op) && !isControlFlow) {
       if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
               arith::ConstantOp, arith::IndexCastOp, arith::AddIOp,
-              arith::MulIOp, arith::SubIOp, arith::DivUIOp, arith::RemUIOp>(op))
+              arith::MulIOp, arith::SubIOp, arith::DivUIOp, arith::RemUIOp>(op)) {
+        // The entry block keeps its originals in place. A rebuilt loop body is
+        // new, so the address/view/scalar ops it consumes must be cloned and
+        // remapped into it or the cloned consumers would reference the old
+        // body that is about to be erased.
+        if (!insertBeforeEachOp) {
+          Operation *clone = op->clone();
+          SmallVector<Value> clonedOperands;
+          clonedOperands.reserve(op->getNumOperands());
+          for (Value operand : op->getOperands())
+            clonedOperands.push_back(registers.lookupOrDefault(operand));
+          clone->setOperands(clonedOperands);
+          builder.insert(clone);
+          for (auto [from, to] :
+               llvm::zip(op->getResults(), clone->getResults()))
+            registers.map(from, to);
+        }
         continue;
+      }
       return op->emitOpError("unsupported operation in a SIMD scope: it produces "
                              "no tensor and is not address arithmetic");
     }
@@ -425,7 +591,7 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
     if (auto load = dyn_cast<tile::VLoadOp>(op)) {
       // The buffer operand is already a memref here (TileAllocToMemRef ran
       // earlier), so the ODS accessor, which casts to BufType, must not be used.
-      Value tile = op->getOperand(0);
+      Value tile = registers.lookupOrDefault(op->getOperand(0));
       auto memref = getTileType(op, tile);
       if (failed(memref))
         return failure();
@@ -445,6 +611,11 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       // not read contiguously. The passthrough is a zero splat, which is what the
       // AVE gather lowering accepts (anything else would need a select).
       if (Value logicalIndex = load.getIndex()) {
+        if (load.getDistAttr())
+          return op->emitOpError("a dist hint cannot be combined with an indexed load");
+        if (memref->getRank() != 1)
+          return op->emitOpError(
+              "indexed load (gather) requires a rank-1 tile; flatten the view first");
         Value indexVector = registers.lookupOrNull(logicalIndex);
         if (!indexVector)
           return op->emitOpError("gathers with an index that is not register-resident; "
@@ -466,7 +637,11 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         replaced.push_back(op);
         continue;
       }
-      if (failed(checkRegisterReadable(op, tile, *memref)))
+      if (!hasContiguousLayout(*memref))
+        return op->emitOpError(
+            "strided tile loads are not supported yet; copy the tile contiguously "
+            "or express it as an explicit rank-1 gather");
+      if (failed(checkRegisterReadable(op, tile, *memref, load.getDistAttr())))
         return failure();
       Value padding = builder.create<arith::ConstantOp>(
           loc, builder.getZeroAttr(tensor.getElementType()));
@@ -476,7 +651,8 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       // directly and bypasses the classifier. Without a hint the transfer op is
       // emitted and the AVE pipeline's layout solver picks the distribution.
       if (auto dist = load.getDistAttr()) {
-        auto read = builder.create<VFLoadOp>(loc, regType, tile, zero);
+        auto read =
+            builder.create<VFLoadOp>(loc, regType, tile, ValueRange(indices));
         auto pattern = symbolizeLoadDist(dist.getValue());
         if (!pattern)
           return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
@@ -498,7 +674,7 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
 
     if (auto store = dyn_cast<tile::VStoreOp>(op)) {
       // See VLoadOp: the destination is a memref by now, not a BufType.
-      Value tile = op->getOperand(0);
+      Value tile = registers.lookupOrDefault(op->getOperand(0));
       auto memref = getTileType(op, tile);
       if (failed(memref))
         return failure();
@@ -510,7 +686,7 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         if (isa<RankedTensorType>(logical.getType()))
           return op->emitOpError("stores a value that is not register-resident; "
                                  "bring it in with tle.vload");
-        value = logical;
+        value = registers.lookupOrDefault(logical);
       }
       VectorType tileVecType = toTileVectorType(*memref);
       // The flat register form: what the AVE ops take, and what the masked store
@@ -544,6 +720,9 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       if (Value logicalIndex = store.getIndex()) {
         if (store.getDistAttr())
           return op->emitOpError("a dist hint cannot be combined with an indexed store");
+        if (memref->getRank() != 1)
+          return op->emitOpError(
+              "indexed store (scatter) requires a rank-1 tile; flatten the view first");
         Value indexVector = registers.lookupOrNull(logicalIndex);
         if (!indexVector)
           return op->emitOpError("scatters with an index that is not register-resident; "
@@ -576,13 +755,16 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
         if (!pattern)
           return op->emitOpError() << "unknown dist hint '" << dist.getValue() << "'";
         int64_t laneCount = cast<VectorType>(flatValue.getType()).getNumElements();
+        VectorType flatMaskType = VectorType::get({laneCount}, builder.getI1Type());
         Value predicate = mask;
         if (!predicate)
           predicate = builder.create<VFPgeOp>(
-              loc, VectorType::get({laneCount}, builder.getI1Type()),
+              loc, flatMaskType,
               PgePatternAttr::get(builder.getContext(), PgePattern::ALL));
-        auto masked =
-            builder.create<VFMaskedStoreOp>(loc, tile, ValueRange{zero}, predicate, flatValue);
+        else if (predicate.getType() != flatMaskType)
+          predicate = builder.create<vector::ShapeCastOp>(loc, flatMaskType, predicate);
+        auto masked = builder.create<VFMaskedStoreOp>(
+            loc, tile, ValueRange(indices), predicate, flatValue);
         masked.setPattern(*pattern);
         replaced.push_back(op);
         continue;
@@ -596,8 +778,6 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
                      mask, builder.getBoolArrayAttr(inBounds))
                : builder.create<vector::TransferWriteOp>(
                      loc, value, tile, indices, ArrayRef<bool>(inBounds));
-      if (auto dist = store.getDistAttr())
-        write->setAttr("tile.dist", dist);
       replaced.push_back(op);
       continue;
     }
@@ -646,7 +826,7 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
       if (!tensor)
         return op->emitOpError("expects a ranked tensor result");
       Value broadcast = builder.create<vector::BroadcastOp>(
-          loc, toRegisterType(tensor), splat.getSrc());
+          loc, toRegisterType(tensor), registers.lookupOrDefault(splat.getSrc()));
       registers.map(splat.getResult(), broadcast);
       replaced.push_back(op);
       continue;
@@ -737,14 +917,20 @@ static LogicalResult rewriteSequence(OpBuilder &builder,
               registers.map(operand, mapped);
           }
         }
-        if (!mapped)
-          return op->emitOpError()
-                 << "operates on a tensor defined outside the SIMD region; bring "
-                    "it in with tle.vload (operand defined by '"
-                 << operand.getDefiningOp()->getName() << "')";
+        if (!mapped) {
+          InFlightDiagnostic diag =
+              op->emitOpError()
+              << "operates on a tensor defined outside the SIMD region; bring "
+                 "it in with tle.vload";
+          if (Operation *def = operand.getDefiningOp())
+            diag << " (operand defined by '" << def->getName() << "')";
+          else
+            diag << " (operand has no defining op)";
+          return diag;
+        }
         operands.push_back(mapped);
       } else {
-        operands.push_back(operand);
+        operands.push_back(registers.lookupOrDefault(operand));
       }
     }
     Operation *clone = op->clone();
@@ -781,7 +967,7 @@ static LogicalResult lowerBody(scope::ScopeOp vf) {
                              /*insertBeforeEachOp=*/true)))
     return failure();
 
-  insertStoreLoadBarriers(block, builder);
+  insertStoreLoadBarriers(block);
   return success();
 }
 

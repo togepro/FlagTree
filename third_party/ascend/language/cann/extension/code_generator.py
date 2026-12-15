@@ -83,17 +83,37 @@ def _resolve_scope_mode(context_expr):
     Declaring the mode twice with different values (``tle.scope("vector",
     core_mode="cube")``) is a contradiction, not a precedence question.
     """
-    declared = []
     func = context_expr.func
+    attribute_mode = None
     if isinstance(func, ast.Attribute) and func.attr in _SCOPE_MODE_NAMES:
-        declared.append(func.attr)
+        attribute_mode = func.attr
+
+    args = context_expr.args
+    if len(args) > 1:
+        raise ValueError("scope() takes at most one positional mode argument")
+    if args and attribute_mode is not None:
+        raise ValueError(f"tle.scope.{attribute_mode}() takes no positional arguments")
+    if args:
+        arg = args[0]
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                and arg.value in _SCOPE_MODE_NAMES):
+            raise ValueError("scope() positional argument must be one of "
+                             "'cube', 'vector', 'simd'")
+
+    declared = []
+    if attribute_mode is not None:
+        declared.append(attribute_mode)
+    if args:
+        declared.append(args[0].value)
     for keyword in context_expr.keywords:
-        if keyword.arg == "core_mode" and isinstance(keyword.value, ast.Constant):
-            if keyword.value.value in _SCOPE_MODE_NAMES:
-                declared.append(keyword.value.value)
-    if len(context_expr.args) == 1 and isinstance(context_expr.args[0], ast.Constant):
-        if context_expr.args[0].value in _SCOPE_MODE_NAMES:
-            declared.append(context_expr.args[0].value)
+        if keyword.arg is None:
+            raise ValueError("scope() does not accept **kwargs")
+        if keyword.arg == "core_mode":
+            if not (isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                    and keyword.value.value in _SCOPE_MODE_NAMES):
+                raise ValueError("core_mode must be one of 'cube', 'vector', 'simd'")
+            declared.append(keyword.value.value)
     if len(set(declared)) > 1:
         raise ValueError(f"conflicting scope modes: {' vs '.join(declared)}")
     return declared[0] if declared else None
@@ -102,18 +122,14 @@ def _resolve_scope_mode(context_expr):
 def _scope_attrs_for_mode(context_expr, scope_attrs, mode):
     """Fold the resolved core ``mode`` into the scope attributes.
 
-    ``_resolve_scope_mode`` has already rejected contradictions, so ``mode`` is
-    unambiguous; this only rejects positional arguments on the attribute form and
-    records ``core_mode``.
+    ``_resolve_scope_mode`` has already validated arity, types and
+    contradictions, so ``mode`` is unambiguous and any positional argument on
+    the attribute form has been rejected.
 
     * ``tle.scope.cube()`` / ``.vector()`` — mode comes from the attribute;
     * ``tle.scope("cube" | "vector")`` — positional compatibility alias (which
       used to be silently dropped, yielding a scope with no core type at all).
     """
-    attribute_mode = context_expr.func.attr if isinstance(context_expr.func, ast.Attribute) else None
-    if attribute_mode in ("cube", "vector") and context_expr.args:
-        # The mode lives in the attribute, so positional arguments are meaningless.
-        raise ValueError(f"tle.scope.{attribute_mode}() takes no positional arguments")
     if mode in ("cube", "vector"):
         scope_attrs["core_mode"] = mode
     return scope_attrs
@@ -129,9 +145,13 @@ def _simd_scope_attrs(generator, node):
     """
     context_expr = node.items[0].context_expr
     args = context_expr.args
-    # Compatibility alias: `tle.scope("simd")`. Anything else (including
-    # `core_mode=`, which would contradict the implied vector core) is an error.
-    legacy = len(args) == 1 and isinstance(args[0], ast.Constant) and args[0].value == "simd"
+    attribute_mode = (context_expr.func.attr
+                      if isinstance(context_expr.func, ast.Attribute) else None)
+    # Compatibility alias: `tle.scope("simd")` only (not `tle.scope.simd("simd")`).
+    # Anything else (including `core_mode=`, which would contradict the implied
+    # vector core) is an error.
+    legacy = (attribute_mode not in _SCOPE_MODE_NAMES and len(args) == 1
+              and isinstance(args[0], ast.Constant) and args[0].value == "simd")
     if (args and not legacy) or context_expr.keywords or node.items[0].optional_vars:
         raise ValueError("tle.scope.simd() takes no arguments and has no result")
     options = generator.builder.options
@@ -229,6 +249,8 @@ def handle_scope_with(generator, node):
     """
     context_expr = node.items[0].context_expr
     mode = _resolve_scope_mode(context_expr)
+    if mode is None:
+        raise ValueError("scope() requires a core mode: 'cube', 'vector', or 'simd'")
     simd = mode == "simd"
     if simd:
         scope_attrs = _simd_scope_attrs(generator, node)

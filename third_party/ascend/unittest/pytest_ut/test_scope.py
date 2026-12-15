@@ -180,6 +180,44 @@ def kernel_scope_simd_rebind(x_ptr, n, BLOCK: tl.constexpr):
     tl.store(x_ptr + tl.arange(0, BLOCK), x, mask=tl.arange(0, BLOCK) < n)
 
 
+
+@triton.jit
+def kernel_scope_simd_positional_alias(x_ptr, n, BLOCK: tl.constexpr):
+    """The call-form compatibility alias tle.scope("simd") still works."""
+    with al.scope("simd"):
+        pass
+
+
+@triton.jit
+def kernel_scope_simd_positional_bad(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope.simd("simd"):
+        pass
+
+
+@triton.jit
+def kernel_scope_multi_positional(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope("vector", "cube"):
+        pass
+
+
+@triton.jit
+def kernel_scope_bad_positional_value(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope("bogus"):
+        pass
+
+
+@triton.jit
+def kernel_scope_no_mode(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope():
+        pass
+
+
+@triton.jit
+def kernel_scope_bad_core_mode(x_ptr, n, BLOCK: tl.constexpr):
+    with al.scope(core_mode="bogus"):
+        pass
+
+
 @triton.jit
 def kernel_scope_simd_vload(X, O, N: tl.constexpr):
     """The M1 shape: tile.vload -> tensor ops -> tile.vstore inside one scope.scope."""
@@ -357,6 +395,29 @@ def test_scope_simd_bad_dist_rejected(capfd):
     with pytest.raises((RuntimeError, CompilationError)):
         compile_kernel(kernel_scope_simd_bad_dist, {"X": "*fp32", "O": "*fp32"}, {})
     assert "unknown dist hint" in capfd.readouterr().err
+
+
+
+def test_scope_simd_positional_alias():
+    mlir = compile_kernel(kernel_scope_simd_positional_alias, {"x_ptr": "*fp32", "n": "i32"},
+                          {"BLOCK": 256})
+    assert "VECTOR" in mlir.upper()
+    assert "SIMD" in mlir
+
+
+@pytest.mark.parametrize(
+    "kernel, match",
+    [
+        (kernel_scope_simd_positional_bad, "takes no positional arguments"),
+        (kernel_scope_multi_positional, "at most one positional"),
+        (kernel_scope_bad_positional_value, "must be one of"),
+        (kernel_scope_no_mode, "requires a core mode"),
+        (kernel_scope_bad_core_mode, "core_mode must be one of"),
+    ],
+)
+def test_scope_malformed_calls_rejected(kernel, match):
+    with pytest.raises((CompilationError, ValueError), match=match):
+        compile_kernel(kernel, {"x_ptr": "*fp32", "n": "i32"}, {"BLOCK": 256})
 
 
 def test_scope_simd_tensor_escape_rejected():

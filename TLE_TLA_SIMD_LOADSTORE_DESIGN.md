@@ -235,34 +235,37 @@ it forces the lowering. Nothing else in the surface API changes.
 #   the pre-existing `tle.scope(core_mode=...)`.
 
 tle.vload(src,                     # tile.buf / tile.subview, UB, <= 1 VL (sub-VL allowed)
-          index=None,              # optional tensor<Lxi32> element offsets -> gather
+          index=None,              # optional tensor<Lxi32> offsets -> gather (rank-1 tiles)
           *,
-          mask=None,               # ONLY with index: suppresses the memory access
           dist=None)               # optional hint: "NORM"/"DINTLV_B16"/... (P6)
 
     -> tl.tensor                   # shape == src.shape, dtype == src.dtype, vreg-resident
 
 tle.vstore(dst,                    # tile.buf / tile.subview, UB, <= 1 VL
            value,                  # tensor, shape/dtype must match dst (see ONEPT note)
-           index=None,             # optional -> scatter
+           index=None,             # optional -> scatter (rank-1 tiles)
            *,
-           mask=None,              # optional, native masked store (this is where tails go)
-           dist=None)              # optional hint
+           mask=None,              # optional, native masked store / scatter predicate
+           dist=None)              # optional hint (mutually exclusive with index)
     -> None
 ```
 
 Notes that the sub-VL decision and the backend make necessary:
 
-* **No `mask`/`other` on a plain `tle.vload`.** A load reads a register; the tensor type says
+* **`tle.vload` has no `mask`/`other`.** A load reads a register; the tensor type says
   how many lanes are meaningful, and every downstream AVE op gets `pge<VLL>` as its mask, so
   the extra lanes are unobservable by construction. Masking lanes is `tl.where` (→ `vsel`),
   and masking a *tail* is done on the store. This also avoids a real trap: the backend does
   **not** zero inactive lanes for a rank-1 masked `transfer_read` — it pushes the mask into the
   consumers (`arith-vector-mask-analyze`), so offering `other=` on `vload` would silently
   break its own contract.
-* **`mask` is valid only with `index`**, where it is a genuine operand of `ave.hir.vgather`
-  (it suppresses the memory access) and inactive lanes read 0 — matching TLA. Non-zero padding
-  is not supported by the current lowering, so it is not offered.
+* **`mask` is an optional `tle.vstore` operand, independent of `index`.** Without an index it
+  is the native masked store (this is where tails go); with an index it is the scatter
+  predicate. Inactive store lanes leave the buffer untouched. A masked gather is not exposed
+  on `tle.vload` yet (the lowered `vector.gather` uses an all-true mask).
+* **`index` and `dist` are mutually exclusive** on both ops, and indexed ops require a rank-1
+  tile (flatten the view first). A rank-N tile with `dist` is supported: the AVE op takes one
+  zero index per memref dimension and the mask/value are flattened to the register form.
 * **Scatter needs no `index` argument.** A strided `dst` subview is enough: the backend already
   turns a general strided `vector.transfer_write` into `ave.hir.vscatter` with a synthesized
   offset vector, and a `[≤8, one 32B block]` strided subview into `vsstb`. Keep `index` for the
@@ -285,7 +288,7 @@ Notes that the sub-VL decision and the backend make necessary:
 | V4 | base address is 32B aligned, and each stride is a multiple of `32/sizeof(T)` — **checked statically** (const or affine modulo over loop IVs, R8), not left to the backend | avoids the unstable `vldas/vldus` path |
 | V4b | the source buffer provides a full readable VL (256 B) behind the tile base, or the selected `dist`'s read extent fits (§1.3 rule 5). Verifier checks static offsets against the `tile.alloc` shape; UB allocs are rounded to 256 B | a sub-VL tile still triggers a 256 B read; this is a UB-overflow class of bug |
 | V5 | the value type of `vstore` equals the tile's element type and shape — **except** the documented ONEPT form (full-register value, 1-element tile) | no implicit convert on store (TLA's `PK_*` misuse is a real bug class) |
-| V6 | `mask` is legal only together with `index`; `index` has the same lane count as the tile and is `i32` (16-bit data may use `i16`); inactive gather lanes read 0 | matches `hivm.vgather`; `vector.gather` lowering rejects non-zero passthru |
+| V6 | `vload` has no `mask`; `vstore` `mask` is optional and independent of `index`; `index` requires a rank-1 tile, has the same lane count as the tile and is `i32` (16-bit data may use `i16`); `index` and `dist` are mutually exclusive; inactive gather lanes read 0 | matches the shipped API and `hivm.vgather`/`hivm.vscatter`; `vector.gather` lowering rejects non-zero passthru |
 | V7 | only inside `tle.scope.simd()`; no nesting; no `return` inside | as in `simd-zsm`'s code generator |
 | V8 | `dist` hint, if given, is legal for this shape/dtype/alignment (checked with the same logic as the classifier) | hint must not be able to produce wrong code |
 
@@ -310,7 +313,7 @@ with. `Owner` = who performs the fusion; **existing** means it works today in
 | `vsts INTLV_*`, `MRG2CHN/MRG4CHN` | `tl.interleave(a,b)` then `tle.vstore` | `<INTLV_B*>`, `<MRG2CHN_B*>` via layout solve | existing/partial |
 | `pld` | `tle.vload(mask_tile[i:i+32B])` where `mask_tile : !tile.buf<[256],i1,UB>` | `ave.hir.vload <NORM>` + `functionType=pb*` → `hivm.plds.b8` | **existing** store/load path; **new** = the `i1` tile type + the `pb*` attr for `L<256` (§2.5) |
 | `pst` | `tle.vstore(mask_tile[i:i+32B], mask)` | `ave.hir.masked_store <NORM_B8>` + `functionType=pb*` → `hivm.psts.b8` | **existing** for `L=256` (pb8 default); **new** = `pb16/pb32` density attr |
-| `vgather` / `vld` | `tle.vload(t, index=idx, mask=m)` | `ave.hir.vgather` | existing via `vector.gather` |
+| `vgather` / `vld` | `tle.vload(t, index=idx)` (masked gather not exposed) | `ave.hir.vgather` | existing via `vector.gather` |
 | `vsstb` | `tle.vstore(dst2d[r, c], v)` where `dst2d : [≤8, 32/sizeof(T)]`, row stride `S`, `S % (32/sizeof(T)) == 0`, `S != 32/sizeof(T)` | `ave.hir.store_with_stride %buf[r,c], S, mask, v` | **existing** — `lowerStridedTransferWrite` / `transferWriteWithStride` on a strided `vector.transfer_write` |
 | (`vscatter`) | `tle.vstore(t, v)` on a general strided subview | `ave.hir.vscatter` (offset vector synthesized by the pass) | **existing** — general strided `vector.transfer_write` |
 
@@ -863,7 +866,7 @@ anything marked **deferred** is explicitly out of scope until noted.
 | # | Decision | Resolution |
 |---|---|---|
 | R1 | Register granularity of `tle.vload` | **Sub-VL allowed.** `numel × sizeof(T) ≤ 2048` bits; the tensor type declares how many lanes are meaningful and every AVE op is masked with `pge<VLL>`. Larger than one VL is still an error (with the "write a loop" hint). **M1** |
-| R2 | `mask`/`other` on `tle.vload` | **Removed** for the plain form (the backend does not zero inactive lanes for rank-1 masked reads; it pushes the mask into consumers). `mask` is valid **only with `index`**, where it is a real `vgather` operand and inactive lanes read 0. Tails are masked on the store. **M1** |
+| R2 | `mask`/`other` on `tle.vload` | **Removed**: `tle.vload` has no mask parameter (the backend does not zero inactive lanes for rank-1 masked reads; it pushes the mask into consumers). `tle.vstore` accepts an optional `mask` independently of `index` (native masked store / scatter predicate); inactive store lanes are untouched. Tails are masked on the store. **M1** |
 | R3 | Sub-VL bounds contract | A load reads one full VL (256 B) regardless of the tile's logical size ⇒ the source needs 256 B of readable, in-bounds UB behind the base, or a `dist` whose read extent fits. Verifier checks static cases against the `tile.alloc` shape; UB allocations are rounded to 256 B. **M1** |
 | R4 | Tiles larger than one VL | **Rejected** in M1 (no auto-unroll). **M1** |
 | R5 | Pass ownership | ODS + verifier in **flir**; `TileSimdLegalize` in **flagtree** (`third_party/ascend/lib/CommonIRToHIVM/SimdScope.cpp`). **Revised**: the pass has to recognise a `hivm.vf_mode` attribute and insert `ave.hir.membar`, so it cannot live in a target-neutral repo. **M1, implemented** |
@@ -921,13 +924,17 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 
 | Area | State |
 |---|---|
-| Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes |
-| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index, scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads |
-| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register iter_args, `VST_VLD` barrier insertion |
-| Tests | 35 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
+| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
+| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
+| Tests | 56 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 
+* **Strided loads.** The read side has no equivalent of the store-side strided lowering; a
+  `tle.vload` of a non-contiguous tile is currently rejected with a diagnostic instead of
+  emitting an unsupported `transfer_read`. Synthesizing a `vector.gather` (or adding the
+  read-side counterpart upstream) remains owed.
 * **Predicate tiles (`pld`/`pst`).** The type side is ready (`!tile.buf<[L], i1, UB>`
   is expressible and the verifier accepts it), but the lowering needs the AVE predicate
   *density* (`functionType = pb8/pb16/pb32`) and a predicate byte view of the buffer, neither of
@@ -960,13 +967,16 @@ cannot be done without a 950DT (R18). What the work established about the select
 
 ### 7.4 The one risk that must not ship silently
 
-**A sub-register tile load reads a whole 256-byte register.** `HIVMLoadOpLowering` coerces the
-result vector to `VL_BITS / elemBits` lanes, so a 32-lane `f32` tile still issues
-`vldsx1.v64f32`. The tile base therefore needs one register of readable storage behind it
-(rule V4b, §1.3 rule 5). The pass now enforces this **statically when it is provable**: a
-sub-register tile whose static offset leaves fewer than 2048 bits in its root allocation is
-rejected with a diagnostic that asks for a padded UB buffer. A dynamic subview offset or a
-dynamic root shape remains the documented contract (the read is still one register wide).
+**A sub-register tile load reads a whole 256-byte register (unless its `dist` reads less).**
+`HIVMLoadOpLowering` coerces the result vector to `VL_BITS / elemBits` lanes, so a 32-lane
+`f32` tile still issues `vldsx1.v64f32` for NORM. The tile base therefore needs the selected
+distribution's read extent behind it: 2048 bits for NORM, 128 B for `UNPK_B16`, one element
+for `BRC_*`, one 32 B block for `E2B/BLK` (rule V4b, §1.3 rule 5). The pass enforces this
+**statically when it is provable**: a contiguous tile in a contiguous zero-based root
+allocation whose static offset leaves fewer readable bits than required is rejected with a
+diagnostic that asks for a padded UB buffer. A dynamic subview offset, a dynamic root shape,
+or a non-contiguous root remains the documented contract; non-contiguous tile loads are
+rejected separately (see §7.2).
 
 ---
 
@@ -984,7 +994,7 @@ dynamic root shape remains the documented contract (the read is still one regist
 | `vsts(..., PK_B32)` | `masked_store <PK_B32>` | `functionType=pk` (auto) | `hivm.vsts…` | `tle.vstore(bf16t, x.to(bf16))` |
 | `pld(b, o, w)` | `vload <NORM>` on i1 | `functionType=pb{8,16,32}` | `hivm.plds.b8` | `tle.vload(mask_tile[o:o+32B])` |
 | `pst(b, o, p)` | `masked_store <NORM_B8>` on i1 | `functionType=pb*` | `hivm.psts.b8` | `tle.vstore(mask_tile[o:o+32B], p)` |
-| `vgather(b,o,i,m)` | `vgather` | – | `hivm.vgather.v{L}{T}` | `tle.vload(t[o:], index=i, mask=m)` |
+| `vgather(b,o,i,m)` | `vgather` | – | `hivm.vgather.v{L}{T}` | `tle.vload(t[o:], index=i)` (masked gather not exposed) |
 | `vld(b,o,i,m)` | `vgather` (alias) | – | same | same |
 | `vsstb(v,b[r,c],S,m)` | `store_with_stride` | – | `hivm.vsstb.v{L}{T}` | `tle.vstore(t2d[r,c] [8,B] stride S, v)` |
 | `vscatter(v,b,o,i,m)` | `vscatter` | – | `hivm.vscatter…` | `tle.vstore(strided t, v)` |

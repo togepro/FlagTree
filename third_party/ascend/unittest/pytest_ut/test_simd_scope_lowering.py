@@ -237,6 +237,194 @@ def kernel_scatter(X):
         tle.vstore(o, v, idx)
 
 
+
+
+@triton.jit
+def kernel_loop_attribute(X, O, N):
+    """Loop attributes (e.g. tt.num_stages) survive the loop rebuild."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        for _ in tl.range(0, N, num_stages=2):
+            acc = acc + tle.vload(x)
+        tle.vstore(o, acc)
+
+
+@triton.jit
+def kernel_store_only_loop(X, N):
+    """A loop with no tensor results and no iter_args is still a legal scf.for."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        for _ in range(N):
+            tle.vstore(x, tle.vload(x))
+
+
+@triton.jit
+def kernel_subview_in_loop(X, O, N):
+    """Address arithmetic/views in a loop body must be cloned into the new body."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        for _ in range(N):
+            t = tle.dsa.subview(x, (0, ), (64, ), (1, ))
+            acc = acc + tle.vload(t)
+        tle.vstore(o, acc)
+
+
+@triton.jit
+def kernel_scalar_loop_carried(X, N):
+    """A loop-carried scalar must be remapped along with the tensor iter_arg."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        count = N
+        for _ in range(N):
+            count = count + 1
+            v = v + 1.0
+        tle.vstore(x, v, mask=tl.arange(0, 64) < count)
+
+
+@triton.jit
+def kernel_dist_store_then_load(X, O):
+    """A dist-hinted store (AVE op) followed by a load needs a barrier too."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(x, v, dist="NORM_B32")
+        w = tle.vload(x)
+        tle.vstore(o, w)
+
+
+@triton.jit
+def kernel_scatter_then_load(X, O):
+    """A scatter followed by a load of the same buffer needs a barrier too."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        idx = tl.arange(0, 64)
+        tle.vstore(x, v, idx)
+        w = tle.vload(x)
+        tle.vstore(o, w)
+
+
+@triton.jit
+def kernel_store_before_loop(X, O, N):
+    """A store before a loop must order a load inside the loop body."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        tle.vstore(x, acc)
+        for _ in range(N):
+            acc = acc + tle.vload(x)
+        tle.vstore(o, acc)
+
+
+@triton.jit
+def kernel_loop_backedge(X, O, N):
+    """A store at the end of a loop body orders the next iteration's load."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        for _ in range(N):
+            acc = acc + tle.vload(x)
+            tle.vstore(x, acc)
+        tle.vstore(o, acc)
+
+
+@triton.jit
+def kernel_loop_store_then_load_after(X, O, N):
+    """A store inside a loop must order a load after the loop."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        for _ in range(N):
+            tle.vstore(x, acc)
+        w = tle.vload(x)
+        tle.vstore(o, w)
+
+
+@triton.jit
+def kernel_rank2_dist(X):
+    """Rank-2 dist-hinted ops pass one index per memref dimension."""
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, dist="NORM")
+        tle.vstore(o, v, dist="NORM_B32")
+
+
+@triton.jit
+def kernel_rank2_masked_dist_store(X):
+    """A mask on a rank-2 dist-hinted store must be flattened for the AVE op."""
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        m = tl.reshape(tl.arange(0, 64) < 32, (8, 8))
+        tle.vstore(o, v, mask=m, dist="NORM_B32")
+
+
+@triton.jit
+def kernel_rank2_gather(X):
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, tl.arange(0, 64))
+        tle.vstore(o, v)
+
+
+@triton.jit
+def kernel_rank2_scatter(X):
+    x = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, tl.arange(0, 64))
+
+
+@triton.jit
+def kernel_index_and_dist_load(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, tl.arange(0, 64), dist="NORM")
+        tle.vstore(x, v)
+
+
+@triton.jit
+def kernel_index_and_dist_store(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(x, v, tl.arange(0, 64), dist="NORM_B32")
+
+
+@triton.jit
+def kernel_strided_load(X):
+    src = tle.dsa.alloc((8, 16), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((8, 8), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (0, 0), (8, 8), (1, 2))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
+def kernel_brc_tiny_tile(X):
+    """BRC reads one element, so a one-element allocation is enough."""
+    x = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x, dist="BRC_B32")
+        tle.vstore(o, v)
+
+
 @triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
@@ -422,6 +610,121 @@ def test_lowering_scatter():
     assert "ave.hir.vscatter" in mlir
     assert "vector.transfer_write" not in mlir
     assert "vector.scatter" not in mlir
+
+
+
+def test_lowering_store_only_loop():
+    """A loop with no tensor iter_args lowers instead of being rejected."""
+    mlir = compile_and_lower(kernel_store_only_loop, {"X": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "iter_args" not in mlir
+    assert "tile.vload" not in mlir and "tile.vstore" not in mlir
+
+
+
+def test_lowering_loop_preserves_attributes():
+    mlir = compile_and_lower(kernel_loop_attribute, {"X": "*fp32", "O": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "tt.num_stages = 2" in mlir
+
+
+def test_lowering_subview_in_loop():
+    """A subview in a rebuilt loop body is cloned and remapped, not left dangling."""
+    mlir = compile_and_lower(kernel_subview_in_loop, {"X": "*fp32", "O": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "memref.subview" in mlir
+    assert "tensor<" not in mlir
+
+
+def test_lowering_scalar_loop_carried():
+    """A scalar loop-carried value is remapped to the rebuilt loop's result."""
+    mlir = compile_and_lower(kernel_scalar_loop_carried, {"X": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "iter_args" in mlir
+    assert "vector<64xf32>" in mlir
+    assert "tensor<" not in mlir
+
+
+def test_lowering_barrier_for_dist_store_then_load():
+    mlir = compile_and_lower(kernel_dist_store_then_load, {"X": "*fp32", "O": "*fp32"})
+    start = mlir.index("ave.hir.masked_store <NORM_B32>")
+    barrier = mlir.index("ave.hir.membar", start)
+    load = mlir.index("vector.transfer_read", barrier)
+    assert start < barrier < load
+
+
+def test_lowering_barrier_for_scatter_then_load():
+    mlir = compile_and_lower(kernel_scatter_then_load, {"X": "*fp32", "O": "*fp32"})
+    start = mlir.index("ave.hir.vscatter")
+    barrier = mlir.index("ave.hir.membar", start)
+    load = mlir.index("vector.transfer_read", barrier)
+    assert start < barrier < load
+
+
+def test_lowering_barrier_store_before_loop():
+    mlir = compile_and_lower(kernel_store_before_loop, {"X": "*fp32", "O": "*fp32", "N": "i32"})
+    loop = mlir.index("scf.for")
+    body = mlir[loop:]
+    assert "ave.hir.membar" in body
+    assert body.index("ave.hir.membar") < body.index("vector.transfer_read")
+
+
+def test_lowering_barrier_loop_backedge():
+    mlir = compile_and_lower(kernel_loop_backedge, {"X": "*fp32", "O": "*fp32", "N": "i32"})
+    loop = mlir.index("scf.for")
+    body = mlir[loop:]
+    assert "ave.hir.membar" in body
+    assert body.index("ave.hir.membar") < body.index("vector.transfer_read")
+
+
+def test_lowering_barrier_loop_store_then_load_after():
+    mlir = compile_and_lower(kernel_loop_store_then_load_after,
+                             {"X": "*fp32", "O": "*fp32", "N": "i32"})
+    o_write = mlir.rindex("vector.transfer_write")
+    after_read = mlir.rindex("vector.transfer_read", 0, o_write)
+    barrier = mlir.rindex("ave.hir.membar", 0, after_read)
+    assert mlir.index("scf.for") < barrier < after_read < o_write
+
+
+def test_lowering_rank2_dist_indices():
+    mlir = compile_and_lower(kernel_rank2_dist, {"X": "*fp32"})
+    assert "ave.hir.vload <NORM>" in mlir
+    assert "ave.hir.masked_store <NORM_B32>" in mlir
+    # Each AVE op takes one index per memref dimension.
+    import re
+    assert re.search(r"ave\.hir\.vload <NORM> %x\[[^,\]]+, [^\]]+\]", mlir)
+    assert re.search(r"ave\.hir\.masked_store <NORM_B32> %o\[[^,\]]+, [^\]]+\]", mlir)
+
+
+def test_lowering_rank2_masked_dist_store():
+    mlir = compile_and_lower(kernel_rank2_masked_dist_store, {"X": "*fp32"})
+    assert "ave.hir.masked_store <NORM_B32>" in mlir
+    assert "vector<64xi1>" in mlir
+    assert "vector<8x8xi1>" not in mlir
+
+
+def test_lowering_rejects_rank2_indexed_ops():
+    for kernel in (kernel_rank2_gather, kernel_rank2_scatter):
+        with pytest.raises(Exception, match="rank-1 tile"):
+            compile_and_lower(kernel, {"X": "*fp32"})
+
+
+def test_lowering_rejects_index_with_dist():
+    for kernel in (kernel_index_and_dist_load, kernel_index_and_dist_store):
+        with pytest.raises(Exception, match="cannot combine index with dist"):
+            compile_and_lower(kernel, {"X": "*fp32"})
+
+
+def test_lowering_rejects_strided_load(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_strided_load, {"X": "*fp32"})
+    assert "strided tile loads are not supported" in capfd.readouterr().err
+
+
+def test_lowering_brc_small_read_extent():
+    """A BRC hint only reads one element, so a tiny tile is not rejected."""
+    mlir = compile_and_lower(kernel_brc_tiny_tile, {"X": "*fp32"})
+    assert "ave.hir.vload <BRC_B32>" in mlir
 
 
 def test_lowering_rejects_unsupported_ops():
