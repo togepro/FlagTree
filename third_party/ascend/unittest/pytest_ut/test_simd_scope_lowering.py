@@ -145,6 +145,53 @@ def kernel_loop_accumulate(X, N):
 
 
 @triton.jit
+def kernel_loop_hoisted_constant_init(X, N):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    init = tl.zeros((64, ), tl.float32)
+    with tle.scope.simd():
+        acc = init
+        for _ in range(N):
+            acc = acc + tle.vload(x)
+        tle.vstore(x, acc)
+
+
+@triton.jit
+def kernel_loop_hoisted_constant_yield(X, N):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    c = tl.zeros((64, ), tl.float32)
+    with tle.scope.simd():
+        acc = tle.vload(x)
+        for _ in range(N):
+            acc = c
+        tle.vstore(x, acc)
+
+
+@triton.jit
+def kernel_loop_carried_subview(X, N):
+    buf = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        cur = tle.dsa.subview(buf, (0, ), (64, ), (1, ))
+        for _ in range(N):
+            v = tle.vload(cur)
+            tle.vstore(cur, v)
+            cur = tle.dsa.subview(buf, (64, ), (64, ), (1, ))
+
+
+@triton.jit
+def kernel_loop_carried_subview_barrier(X, N):
+    a = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    b = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        cur = tle.dsa.subview(a, (0, ), (64, ), (1, ))
+        tle.vstore(cur, tle.vload(b))
+        for _ in range(N):
+            v = tle.vload(cur)
+            tle.vstore(o, v)
+            cur = tle.dsa.subview(a, (64, ), (64, ), (1, ))
+
+
+@triton.jit
 def kernel_strided_store(X):
     """A rank-2 tile whose rows are not contiguous: the vsstb case.
 
@@ -1630,6 +1677,35 @@ def test_lowering_scatter_hoisted_index():
         assert "ave.hir.vscatter" in mlir
         assert "vector<64xf32>" in mlir
         assert "tensor<" not in mlir
+
+
+def test_lowering_loop_materializes_hoisted_constants():
+    """Loop-carried hoisted constants materialize for both init and yield."""
+    for kernel in (kernel_loop_hoisted_constant_init,
+                   kernel_loop_hoisted_constant_yield):
+        mlir = compile_and_lower(kernel, {"X": "*fp32", "N": "i32"})
+        assert "scf.for" in mlir
+        assert "iter_args" in mlir
+        assert "vector<64xf32>" in mlir
+        assert "tensor<" not in mlir
+
+
+def test_lowering_loop_carried_subview_types_and_barrier():
+    """Loop-carried subviews use a common dynamic-offset type and alias roots."""
+    mlir = compile_and_lower(kernel_loop_carried_subview,
+                             {"X": "*fp32", "N": "i32"})
+    assert "scf.for" in mlir
+    assert "iter_args" in mlir
+    assert "memref.subview" in mlir
+    assert "offset: ?" in mlir
+    assert "tensor<" not in mlir
+
+    mlir = compile_and_lower(kernel_loop_carried_subview_barrier,
+                             {"X": "*fp32", "N": "i32"})
+    loop = mlir.index("scf.for")
+    body = mlir[loop:]
+    assert "ave.hir.membar" in body
+    assert body.index("ave.hir.membar") < body.index("vector.transfer_read")
 
 
 def test_lowering_rejects_unsupported_ops():

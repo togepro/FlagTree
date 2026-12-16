@@ -298,10 +298,14 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());
 
-    // 2. Fold constant offsets to attributes so the result layout offset is
-    // static when possible; dynamic offsets stay Values.
-    SmallVector<OpFoldResult> mixedOffsets =
-        getAsOpFoldResult(op.getOffsets());
+    // 2. Keep offsets as Values even when constant: a static-offset result
+    // layout makes loop-carried subviews at different offsets have different
+    // memref types. Alignment/readable-extent checks resolve constant operands
+    // through the subview trace instead.
+    SmallVector<OpFoldResult> mixedOffsets;
+    mixedOffsets.reserve(op.getOffsets().size());
+    for (Value offset : op.getOffsets())
+      mixedOffsets.push_back(offset);
 
     // 3. Unpack static sizes and strides into OpFoldResult arrays
     SmallVector<OpFoldResult> mixedSizes = getAsOpFoldResult(op.getSizesAttr());

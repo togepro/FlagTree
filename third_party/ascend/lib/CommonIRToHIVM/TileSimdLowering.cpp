@@ -305,10 +305,11 @@ LogicalResult TileSimdLowering::lowerFor(OpBuilder &builder, scf::ForOp forOp,
   for (Value init : forOp.getInitArgs()) {
     Value mapped = registers.lookupOrNull(init);
     if (isa<RankedTensorType>(init.getType())) {
-      if (!mapped)
-        return forOp.emitOpError()
-               << "loop-carried tensor is not register-resident; bring it in "
-                  "with tle.vload";
+      auto initOr = getOrMaterializeRegister(init, registers, forOp.getLoc(),
+                                             forOp);
+      if (failed(initOr))
+        return failure();
+      mapped = *initOr;
       inits.push_back(mapped);
     } else {
       inits.push_back(mapped ? mapped : init);
@@ -344,11 +345,13 @@ LogicalResult TileSimdLowering::lowerFor(OpBuilder &builder, scf::ForOp forOp,
         for (Value operand : yield.getResults()) {
           Value mapped = inner.lookupOrNull(operand);
           if (isa<RankedTensorType>(operand.getType())) {
-            if (!mapped) {
-              yield.emitOpError("yields a tensor that is not register-resident");
+            auto operandOr = getOrMaterializeRegister(operand, inner,
+                                                     yield.getLoc(), yield);
+            if (failed(operandOr)) {
               ok = false;
               return;
             }
+            mapped = *operandOr;
             yields.push_back(mapped);
           } else {
             yields.push_back(mapped ? mapped : operand);

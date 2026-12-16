@@ -282,11 +282,12 @@ Notes that the sub-VL decision and the backend make necessary:
   Other known enum names (for example `PK_*`, `INTLV_*`, `MRG*`, `SPLT*`, `US/DS`) still pass
   the frontend/name checks for propagation tests, but are rejected by lowering with a
   diagnostic until their layout contracts are validated.
-* **Tile layouts and readable extent.** Constant subview offsets are folded into static
-  result layouts, so V4b's readable-extent check covers constant-offset sub-register
-  subviews; dynamic offsets fall back to walking constant `memref.subview` chains. The check
-  only runs when the root and tile have the same element type and a zero-based contiguous
-  root layout (so `memref.view`/`reinterpret_cast` unit changes cannot skew the byte math).
+* **Tile layouts and readable extent.** `tile.subview` offsets stay SSA values in
+  dynamic-offset result layouts, so subviews at different constant offsets share a memref
+  type and can be loop-carried. The V4 alignment and V4b readable-extent checks resolve
+  constant offsets by walking constant `memref.subview` chains. The check only runs when the
+  root and tile have the same element type and a zero-based contiguous root layout (so
+  `memref.view`/`reinterpret_cast` unit changes cannot skew the byte math).
   `memref.view`/`reinterpret_cast` chains are therefore conservatively treated as the dynamic
   contract; a future byte-normalized trace could retain static offsets across same-size views.
   Zero-element tiles are rejected by the frontend and verifier.
@@ -997,7 +998,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, bit-packed predicate tiles (`i1`, 64/128/256 lanes → `pb32/pb16/pb8`, NORM/US/DS loads, unmasked stores, 32-byte alignment/read extent), register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint or predicate tile), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint or predicate tile), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 100 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 102 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 

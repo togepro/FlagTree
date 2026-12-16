@@ -28,13 +28,50 @@ struct BarrierAnalysis {
   DenseMap<Operation *, std::optional<UBAccess>> accessCache;
   DenseMap<Region *, SmallVector<Value, 4>> regionWriteCache;
 
+  /// If `value` is an scf.for region iter arg or result, return the matching
+  /// init argument. Loop-carried buffers therefore alias the value they start
+  /// from instead of each block argument becoming an independent root.
+  static Value getLoopInitAlias(Value value) {
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      auto *owner = arg.getOwner();
+      if (!owner)
+        return Value();
+      auto forOp = dyn_cast<scf::ForOp>(owner->getParentOp());
+      if (!forOp || arg.getArgNumber() == 0)
+        return Value();
+      unsigned index = arg.getArgNumber() - 1;
+      if (index < forOp.getInitArgs().size())
+        return forOp.getInitArgs()[index];
+      return Value();
+    }
+    if (auto forOp = value.getDefiningOp<scf::ForOp>()) {
+      unsigned index = cast<OpResult>(value).getResultNumber();
+      if (index < forOp.getInitArgs().size())
+        return forOp.getInitArgs()[index];
+    }
+    return Value();
+  }
+
   Value rootOf(Value value) {
     auto it = rootCache.find(value);
     if (it != rootCache.end())
       return it->second;
-    Value root = getRootBuffer(value);
-    rootCache[value] = root;
-    return root;
+    Value current = value;
+    SmallPtrSet<Value, 8> seen;
+    while (seen.insert(current).second) {
+      Value root = getRootBuffer(current);
+      if (root != current) {
+        current = root;
+        continue;
+      }
+      if (Value alias = getLoopInitAlias(current)) {
+        current = alias;
+        continue;
+      }
+      break;
+    }
+    rootCache[value] = current;
+    return current;
   }
 
   std::optional<UBAccess> getAccess(Operation *op) {
