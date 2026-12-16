@@ -997,7 +997,7 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
 | `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, bit-packed predicate tiles (`i1`, 64/128/256 lanes → `pb32/pb16/pb8`, NORM/US/DS loads, unmasked stores, 32-byte alignment/read extent), register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
 | Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint or predicate tile), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint or predicate tile), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 99 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| Tests | 100 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 

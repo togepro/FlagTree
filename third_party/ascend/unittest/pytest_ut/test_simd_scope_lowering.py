@@ -273,6 +273,26 @@ def kernel_scatter(X):
 
 
 @triton.jit
+def kernel_scatter_hoisted_full(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    idx = tl.full((64, ), 1, tl.int32)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, idx)
+
+
+@triton.jit
+def kernel_scatter_hoisted_arange(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    idx = tl.arange(0, 64)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, v, idx)
+
+
+@triton.jit
 def kernel_loop_attribute(X, O, N):
     """Loop attributes (e.g. tt.num_stages) survive the loop rebuild."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -1601,6 +1621,15 @@ def test_lowering_predicate_tile_validation(capfd):
         compile_and_lower(kernel_predicate_store_mask, {"X": "*fp32"})
     with pytest.raises(Exception, match="predicate tile only supports dist='NORM_B8'"):
         compile_and_lower(kernel_predicate_bad_store_dist, {"X": "*fp32"})
+
+
+def test_lowering_scatter_hoisted_index():
+    """A scatter index hoisted out of the SIMD scope still materializes."""
+    for kernel in (kernel_scatter_hoisted_full, kernel_scatter_hoisted_arange):
+        mlir = compile_and_lower(kernel, {"X": "*fp32"})
+        assert "ave.hir.vscatter" in mlir
+        assert "vector<64xf32>" in mlir
+        assert "tensor<" not in mlir
 
 
 def test_lowering_rejects_unsupported_ops():

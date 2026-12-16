@@ -592,10 +592,11 @@ LogicalResult TileSimdLowering::lowerStore(
       return store.emitOpError(
           "indexed store (scatter) on a strided tile is not supported; use a "
           "contiguous tile instead");
-    Value indexVector = registers.lookupOrNull(logicalIndex);
-    if (!indexVector)
-      return store.emitOpError("scatters with an index that is not register-resident; "
-                               "bring it in with tle.vload");
+    auto indexOr =
+        getOrMaterializeRegister(logicalIndex, registers, loc, store);
+    if (failed(indexOr))
+      return failure();
+    Value indexVector = *indexOr;
     auto flatType = dyn_cast<VectorType>(flatValue.getType());
     if (!flatType || flatType.getElementTypeBitWidth() != 32)
       return store.emitOpError("scatter supports 32-bit element types on Ascend 950");
