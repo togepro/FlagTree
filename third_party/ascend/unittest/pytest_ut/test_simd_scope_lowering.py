@@ -92,6 +92,19 @@ def _combine_or(a, b):
     return a | b
 
 
+@triton.jit(noinline=True)
+def _nested_called(v):
+    return v * 2.0
+
+
+@triton.jit(noinline=True)
+def _loop_callee(n):
+    acc = n.to(tl.float32)
+    for _ in range(n):
+        acc = _nested_called(acc)
+    return acc
+
+
 @triton.jit
 def kernel_add_mul(X, Y, O):
     """The design note's add_mul_bf16, as far as it can go without a device."""
@@ -1077,6 +1090,16 @@ def kernel_predicate_bad_store_dist(X):
 
 
 @triton.jit
+def kernel_nested_inlined_call(X, N):
+    """A callee loop that calls another helper must inline inside the loop."""
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        scale = _loop_callee(N)
+        tle.vstore(x, v + scale)
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -1734,6 +1757,26 @@ def test_lowering_loop_reassigned_subview_aliases():
     last_bar = mlir.rindex("ave.hir.membar", 0, last_read)
     assert loop < last_bar < last_read
     assert mlir.count("ave.hir.membar") >= 2
+
+
+def test_lowering_nested_inlined_call_in_loop():
+    """Inlining a callee walks its nested regions for further calls."""
+    mlir = compile_and_lower(kernel_nested_inlined_call,
+                             {"X": "*fp32", "N": "i32"})
+    scope_body = mlir[mlir.index("scope.scope"):mlir.index("hivm.func_core_type")]
+    assert "tt.call" not in scope_body
+    assert "scf.for" in scope_body
+    assert "arith.mulf" in scope_body
+    assert "vector<64xf32>" in scope_body
+    assert "tensor<" not in scope_body
+
+
+def test_lowering_scalar_store_no_dead_broadcast():
+    """Plain scalar ONEPT stores materialize only the tile-shaped broadcast."""
+    mlir = compile_and_lower(kernel_reduce_max, {"X": "*fp32"})
+    assert mlir.count("vector.broadcast") == 1
+    mlir = compile_and_lower(kernel_ontept_scalar, {"X": "*fp32"})
+    assert mlir.count("vector.broadcast") == 1
 
 
 def test_lowering_rejects_unsupported_ops():

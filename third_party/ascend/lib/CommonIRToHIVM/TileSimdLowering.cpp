@@ -273,8 +273,12 @@ LogicalResult TileSimdLowering::inlineCallSite(
   OpBuilder builder(call);
   for (Operation &op : entry.without_terminator()) {
     Operation *cloned = builder.clone(op, mapping);
-    if (auto nestedCall = dyn_cast<triton::CallOp>(cloned))
-      worklist.push_back(nestedCall);
+    if (auto directCall = dyn_cast<triton::CallOp>(cloned))
+      worklist.push_back(directCall);
+    cloned->walk([&](triton::CallOp nestedCall) {
+      if (nestedCall.getOperation() != cloned)
+        worklist.push_back(nestedCall);
+    });
   }
   for (auto [from, to] : llvm::zip(ret.getOperands(), call.getResults()))
     to.replaceAllUsesWith(mapping.lookupOrDefault(from));
@@ -563,14 +567,22 @@ LogicalResult TileSimdLowering::lowerStore(
     replaced.push_back(store);
     return success();
   }
-  Value flatValue = value;
-  if (!isa<VectorType>(value.getType())) {
-    flatValue = builder.create<vector::BroadcastOp>(
-        loc, VectorType::get({1}, memref->getElementType()), value);
-    value = builder.create<vector::BroadcastOp>(loc, tileVecType, value);
-  } else {
-    value = asTileVector(builder, loc, value, tileVecType);
-  }
+  // Materialize scalar operands lazily: a plain scalar ONEPT store only
+  // needs the tile-shaped broadcast for its transfer_write, while scatter and
+  // dist-hinted stores use the one-lane flat vector form.
+  Value scalarOrVector = value;
+  auto getFlatValue = [&]() -> Value {
+    if (isa<VectorType>(scalarOrVector.getType()))
+      return scalarOrVector;
+    return builder.create<vector::BroadcastOp>(
+        loc, VectorType::get({1}, memref->getElementType()), scalarOrVector);
+  };
+  auto getTileValue = [&]() -> Value {
+    if (!isa<VectorType>(scalarOrVector.getType()))
+      return builder.create<vector::BroadcastOp>(loc, tileVecType,
+                                                  scalarOrVector);
+    return asTileVector(builder, loc, scalarOrVector, tileVecType);
+  };
   Value mask;
   if (Value logicalMask = store.getMask()) {
     auto maskOr =
@@ -600,6 +612,7 @@ LogicalResult TileSimdLowering::lowerStore(
     if (failed(indexOr))
       return failure();
     Value indexVector = *indexOr;
+    Value flatValue = getFlatValue();
     auto flatType = dyn_cast<VectorType>(flatValue.getType());
     if (!flatType || flatType.getElementTypeBitWidth() != 32)
       return store.emitOpError("scatter supports 32-bit element types on Ascend 950");
@@ -624,6 +637,7 @@ LogicalResult TileSimdLowering::lowerStore(
     if (failed(resolved))
       return failure();
     const DistInfo *distInfo = *resolved;
+    Value flatValue = getFlatValue();
     int64_t laneCount = cast<VectorType>(flatValue.getType()).getNumElements();
     VectorType flatMaskType = VectorType::get({laneCount}, builder.getI1Type());
     Value predicate = mask;
@@ -637,15 +651,16 @@ LogicalResult TileSimdLowering::lowerStore(
     replaced.push_back(store);
     return success();
   }
+  Value tileValue = getTileValue();
   vector::TransferWriteOp write =
       mask ? builder.create<vector::TransferWriteOp>(
-                 loc, value, tile, indices,
+                 loc, tileValue, tile, indices,
                  AffineMapAttr::get(AffineMap::getMinorIdentityMap(
                      memref->getRank(), tileVecType.getRank(),
                      builder.getContext())),
                  mask, builder.getBoolArrayAttr(inBounds))
            : builder.create<vector::TransferWriteOp>(
-                 loc, value, tile, indices, ArrayRef<bool>(inBounds));
+                 loc, tileValue, tile, indices, ArrayRef<bool>(inBounds));
   (void)write;
   replaced.push_back(store);
   return success();
