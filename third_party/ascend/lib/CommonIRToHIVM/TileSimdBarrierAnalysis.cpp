@@ -16,7 +16,7 @@ using namespace mlir::hivmave;
 
 struct UBAccess {
   Operation *op;
-  Value root;
+  SmallVector<Value, 2> roots;
   bool isWrite;
 };
 
@@ -24,54 +24,75 @@ struct UBAccess {
 /// same buffers/ops are seen once by the write collector and again while
 /// inserting barriers (and across nested loops).
 struct BarrierAnalysis {
-  DenseMap<Value, Value> rootCache;
+  DenseMap<Value, SmallVector<Value, 2>> rootCache;
   DenseMap<Operation *, std::optional<UBAccess>> accessCache;
   DenseMap<Region *, SmallVector<Value, 4>> regionWriteCache;
 
-  /// If `value` is an scf.for region iter arg or result, return the matching
-  /// init argument. Loop-carried buffers therefore alias the value they start
-  /// from instead of each block argument becoming an independent root.
-  static Value getLoopInitAlias(Value value) {
+  /// Collect every root buffer a loop-carried value may refer to: a region
+  /// iter arg / loop result may be the init argument on the first iteration
+  /// and any corresponding yielded value on later iterations. Resolve the
+  /// init and yield operands transitively so nested loops and reassigned
+  /// subviews keep all of their aliases.
+  void collectRoots(Value value, SmallPtrSetImpl<Value> &roots,
+                    SmallPtrSetImpl<Value> &visited) {
+    if (!visited.insert(value).second)
+      return;
+    Value root = getRootBuffer(value);
+    if (root != value) {
+      collectRoots(root, roots, visited);
+      return;
+    }
     if (auto arg = dyn_cast<BlockArgument>(value)) {
       auto *owner = arg.getOwner();
-      if (!owner)
-        return Value();
+      if (!owner) {
+        roots.insert(value);
+        return;
+      }
       auto forOp = dyn_cast<scf::ForOp>(owner->getParentOp());
       if (!forOp || arg.getArgNumber() == 0)
-        return Value();
-      unsigned index = arg.getArgNumber() - 1;
-      if (index < forOp.getInitArgs().size())
-        return forOp.getInitArgs()[index];
-      return Value();
+        roots.insert(value);
+      else {
+        unsigned index = arg.getArgNumber() - 1;
+        auto yield =
+            dyn_cast_or_null<scf::YieldOp>(forOp.getBody()->getTerminator());
+        if (!yield) {
+          roots.insert(value);
+          return;
+        }
+        if (index < forOp.getInitArgs().size())
+          collectRoots(forOp.getInitArgs()[index], roots, visited);
+        if (index < yield.getNumOperands())
+          collectRoots(yield.getOperand(index), roots, visited);
+      }
+      return;
     }
     if (auto forOp = value.getDefiningOp<scf::ForOp>()) {
       unsigned index = cast<OpResult>(value).getResultNumber();
-      if (index < forOp.getInitArgs().size())
-        return forOp.getInitArgs()[index];
+      auto yield =
+          dyn_cast_or_null<scf::YieldOp>(forOp.getBody()->getTerminator());
+      if (yield) {
+        if (index < forOp.getInitArgs().size())
+          collectRoots(forOp.getInitArgs()[index], roots, visited);
+        if (index < yield.getNumOperands())
+          collectRoots(yield.getOperand(index), roots, visited);
+      } else {
+        roots.insert(value);
+      }
+      return;
     }
-    return Value();
+    roots.insert(value);
   }
 
-  Value rootOf(Value value) {
+  SmallVector<Value, 2> rootsOf(Value value) {
     auto it = rootCache.find(value);
     if (it != rootCache.end())
       return it->second;
-    Value current = value;
-    SmallPtrSet<Value, 8> seen;
-    while (seen.insert(current).second) {
-      Value root = getRootBuffer(current);
-      if (root != current) {
-        current = root;
-        continue;
-      }
-      if (Value alias = getLoopInitAlias(current)) {
-        current = alias;
-        continue;
-      }
-      break;
-    }
-    rootCache[value] = current;
-    return current;
+    SmallPtrSet<Value, 8> rootSet;
+    SmallPtrSet<Value, 8> visited;
+    collectRoots(value, rootSet, visited);
+    SmallVector<Value, 2> roots(rootSet.begin(), rootSet.end());
+    rootCache[value] = roots;
+    return roots;
   }
 
   std::optional<UBAccess> getAccess(Operation *op) {
@@ -102,7 +123,7 @@ struct BarrierAnalysis {
       accessCache[op] = std::nullopt;
       return std::nullopt;
     }
-    UBAccess access{op, rootOf(base), isWrite};
+    UBAccess access{op, rootsOf(base), isWrite};
     accessCache[op] = access;
     return access;
   }
@@ -118,7 +139,8 @@ struct BarrierAnalysis {
     region.walk([&](Operation *op) {
       if (auto access = getAccess(op))
         if (access->isWrite)
-          found.insert(access->root);
+          for (Value root : access->roots)
+            found.insert(root);
     });
     SmallVector<Value, 4> cached(found.begin(), found.end());
     regionWriteCache[&region] = cached;
@@ -145,8 +167,11 @@ struct BarrierAnalysis {
     for (Operation &op : llvm::make_early_inc_range(block)) {
       if (auto access = getAccess(&op)) {
         if (access->isWrite) {
-          written.insert(access->root);
-        } else if (written.contains(access->root)) {
+          for (Value root : access->roots)
+            written.insert(root);
+        } else if (llvm::any_of(access->roots, [&](Value root) {
+                     return written.contains(root);
+                   })) {
           OpBuilder builder(&op);
           builder.setInsertionPoint(&op);
           auto kind = builder.create<arith::ConstantOp>(

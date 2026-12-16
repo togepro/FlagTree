@@ -192,6 +192,20 @@ def kernel_loop_carried_subview_barrier(X, N):
 
 
 @triton.jit
+def kernel_loop_reassigned_subview_barrier(X, N):
+    a = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    b = tle.dsa.alloc((128, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        cur = tle.dsa.subview(a, (0, ), (64, ), (1, ))
+        for _ in range(N):
+            v = tle.vload(cur)
+            cur = tle.dsa.subview(b, (64, ), (64, ), (1, ))
+            tle.vstore(cur, v)
+        v = tle.vload(cur)
+        tle.vstore(tle.dsa.subview(a, (0, ), (64, ), (1, )), v)
+
+
+@triton.jit
 def kernel_strided_store(X):
     """A rank-2 tile whose rows are not contiguous: the vsstb case.
 
@@ -1706,6 +1720,20 @@ def test_lowering_loop_carried_subview_types_and_barrier():
     body = mlir[loop:]
     assert "ave.hir.membar" in body
     assert body.index("ave.hir.membar") < body.index("vector.transfer_read")
+
+
+def test_lowering_loop_reassigned_subview_aliases():
+    """A yielded subview of a new buffer must contribute to loop-carried aliases."""
+    mlir = compile_and_lower(kernel_loop_reassigned_subview_barrier,
+                             {"X": "*fp32", "N": "i32"})
+    loop = mlir.index("scf.for")
+    body = mlir[loop:]
+    assert "ave.hir.membar" in body
+    assert body.index("ave.hir.membar") < body.index("vector.transfer_read")
+    last_read = mlir.rindex("vector.transfer_read")
+    last_bar = mlir.rindex("ave.hir.membar", 0, last_read)
+    assert loop < last_bar < last_read
+    assert mlir.count("ave.hir.membar") >= 2
 
 
 def test_lowering_rejects_unsupported_ops():
