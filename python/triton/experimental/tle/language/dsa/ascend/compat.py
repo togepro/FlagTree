@@ -85,6 +85,13 @@ def _check_vreg_tile(buf, op):
     if bits > VL_BITS:
         raise ValueError(f"{op}: tile is {numel} x {buf.dtype} = {bits} bits, but one SIMD "
                          f"register holds {VL_BITS}; write a loop over smaller subviews")
+    if buf.dtype == tl.int1:
+        if len(buf.shape) != 1:
+            raise ValueError(f"{op}: predicate tile must be rank-1, got shape "
+                             f"{list(buf.shape)}")
+        if buf.shape[0] not in (64, 128, 256):
+            raise ValueError(f"{op}: predicate tile must have 64, 128, or 256 "
+                             f"lanes (pb32/pb16/pb8), got {buf.shape[0]}")
 
 
 @tl.builtin
@@ -109,6 +116,14 @@ def vload(src, index=None, *, dist=None, _semantic=None, _generator=None):
     _check_vreg_tile(src, "tle.vload")
     index = _unwrap_if_constexpr(index)
     dist = _unwrap_if_constexpr(dist)
+    is_predicate = src.dtype == tl.int1
+    if is_predicate:
+        if index is not None:
+            raise ValueError("tle.vload of a predicate tile takes no index; "
+                             "pld is not a gather")
+        if dist is not None and dist not in ("NORM", "US", "DS"):
+            raise ValueError(f"tle.vload of a predicate tile only supports "
+                             f"NORM, US, or DS dist hints, got {dist!r}")
     if index is not None:
         if dist is not None:
             raise ValueError("tle.vload cannot combine index with dist")
@@ -152,6 +167,7 @@ def vstore(dst, value, index=None, *, mask=None, dist=None, _semantic=None, _gen
     if not getattr(_generator, "_tle_simd_scope", False):
         raise ValueError("tle.vstore requires tle.scope.simd()")
     _check_vreg_tile(dst, "tle.vstore")
+    is_predicate = dst.dtype == tl.int1
     if not isinstance(value, tl.tensor):
         raise TypeError(f"tle.vstore expects a tensor value, got {type(value).__name__}")
     expected = tl.block_type(dst.dtype, list(dst.shape))
@@ -167,6 +183,9 @@ def vstore(dst, value, index=None, *, mask=None, dist=None, _semantic=None, _gen
             raise ValueError(f"tle.vstore value type {value.type} does not match the tile "
                              f"{expected}; convert explicitly")
     mask = _unwrap_if_constexpr(mask)
+    if is_predicate and mask is not None:
+        raise ValueError("tle.vstore of a predicate tile is unmasked and "
+                         "takes no mask")
     if mask is not None:
         if not isinstance(mask, tl.tensor):
             raise TypeError(f"tle.vstore mask must be a tensor, got {type(mask).__name__}")
@@ -179,6 +198,12 @@ def vstore(dst, value, index=None, *, mask=None, dist=None, _semantic=None, _gen
                              f"lanes {wanted}")
     index = _unwrap_if_constexpr(index)
     dist = _unwrap_if_constexpr(dist)
+    if is_predicate:
+        if index is not None:
+            raise ValueError("tle.vstore of a predicate tile takes no index")
+        if dist is not None and dist != "NORM_B8":
+            raise ValueError(f"tle.vstore of a predicate tile only supports "
+                             f"dist='NORM_B8' or no dist hint, got {dist!r}")
     if index is not None:
         if dist is not None:
             raise ValueError("tle.vstore cannot combine index with dist")

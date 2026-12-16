@@ -325,6 +325,17 @@ Notes that the sub-VL decision and the backend make necessary:
   exposed: `tle.vstore` requires a tensor value to match the tile shape. `dist="ONEPT_B32"`
   is optional on the scalar form; a one-element source is also recognized automatically by
   the backend and mapped to `ONEPT_B*`.
+* **Predicate tiles (`pld`/`pst`) are bit-packed `i1` tiles.** A rank-1
+  `!tile.buf<[L], i1, UB>` with `L` in `{256, 128, 64}` maps to predicate density
+  `pb8`/`pb16`/`pb32`. `tle.vload(pred_tile)` lowers directly to
+  `ave.hir.vload <NORM/US/DS>` with `functionType = pb*`; `tle.vstore(pred_tile, pred)`
+  lowers directly to `ave.hir.masked_store <NORM_B8>` with an all-true predicate mask.
+  Loads accept `NORM`, `US`, or `DS`; stores are unmasked (`mask=` is rejected) and
+  accept no dist hint (or `NORM_B8`). Predicate tiles take no `index`, require a
+  contiguous 32-byte-aligned layout, and read 32 bytes for `NORM`/`US` or 64 bytes for
+  `DS`. Because the `i1` storage format is packed, only `tile.vload`, `tile.vstore`,
+  `tile.alloc`, and `tile.subview` may touch `i1` UB buffers; DMA/copy/to_tensor paths
+  reject them.
 
 ### 2.3 Verifier rules (all static, all with their own diagnostic)
 
@@ -377,10 +388,11 @@ the read-side counterpart of the strided-store machinery (§4.6). This is materi
 than a from-scratch lowering — which is the whole point of routing through the `vector`
 dialect instead of hand-emitting `ave.hir.*` as `simd-zsm` does.
 
-### 2.5 The one real gap: predicate tiles
+### 2.5 Predicate tiles
 
 `pld/pst` cannot be expressed by element-wise tensor ops because they change the *bit
-density* (1 bit per lane). Two ways to model it; recommendation: **(A)**.
+density* (1 bit per lane). **Status: implemented** using option (A) below; the lowering
+emits the direct AVE predicate ops described here.
 
 **(A) `i1`-element tiles, bit-packed by definition** (recommended)
 
@@ -983,9 +995,9 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
 | Area | State |
 |---|---|
 | Scope spelling / IR | `tle.scope.cube|vector|simd()`, one `scope.scope` op, distinguished by attributes; call-form arity/types validated and malformed spellings rejected |
-| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
-| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
-| Tests | 95 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
+| `tile.vload`/`tile.vstore` | ODS + verifier (type-level rules), `dist` hint, gather/scatter index (rank-1 tiles only, mutually exclusive with `dist`), scalar (ONEPT) store, masked store, bit-packed predicate tiles (`i1`, 64/128/256 lanes → `pb32/pb16/pb8`, NORM/US/DS loads, unmasked stores, 32-byte alignment/read extent), register-readable bounds check for sub-register loads with per-`dist` read extent, non-contiguous load rejection |
+| Lowering | `tile.vload` → `vector.transfer_read` / `vector.gather` / `ave.hir.vload` (hint or predicate tile), `tile.vstore` → `vector.transfer_write` / masked store / `ave.hir.vscatter` / `ave.hir.masked_store` (hint or predicate tile), `arith`/`math` cloned onto vectors, `tt.reduce` → `vector.reduction`, `tt.join`/`tt.split` → `vector.interleave`/`deinterleave`, `tt.make_range`/`tt.splat`, constants, `scf.for` with register/scalar iter_args (body ops cloned and loop attributes preserved), `VST_VLD` barrier insertion over both vector and direct AVE memory ops across loops and regions |
+| Tests | 99 IR-level tests (`test_scope.py`, `test_simd_scope_lowering.py`), all green on a build-only host |
 
 ### 7.2 What M2 still owes
 
@@ -993,11 +1005,12 @@ them, and the builder bindings are gone); delete them in the flir repo when conv
   `tle.vload` of a non-contiguous tile is currently rejected with a diagnostic instead of
   emitting an unsupported `transfer_read`. Synthesizing a `vector.gather` (or adding the
   read-side counterpart upstream) remains owed.
-* **Predicate tiles (`pld`/`pst`).** The type side is ready (`!tile.buf<[L], i1, UB>`
-  is expressible and the verifier accepts it), but the lowering needs the AVE predicate
-  *density* (`functionType = pb8/pb16/pb32`) and a predicate byte view of the buffer, neither of
-  which the vector dialect can carry. The `dist`-hint path (which builds `ave.hir.*` directly)
-  is the template; `tla_builder.cc::create_simd_pld` / `predicateByteView` is the reference.
+* **Predicate-tile GM transfer.** Predicate tiles now lower end-to-end through
+  `ave.hir.vload`/`ave.hir.masked_store` with `pb8/pb16/pb32`, and `i1` UB buffers are
+  restricted to `tile.vload`/`tile.vstore`/`tile.alloc`/`tile.subview` so packed storage
+  cannot be confused with byte-per-element DMA/copy/to_tensor paths. Loading or storing a
+  packed mask from GM (or reinterpreting it as `i8`/`u16`) still needs an explicit
+  byte-level layout path.
 * **Fused `DINTLV` load.** `split(reshape(vload))` already lowers correctly as
   `transfer_read` + `vector.deinterleave` (two instructions). Fusing it into the two-result
   `ave.hir.vload <DINTLV_*>` saves one instruction and needs provenance tracking in the pass

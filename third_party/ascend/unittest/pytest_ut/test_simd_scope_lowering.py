@@ -893,6 +893,109 @@ def kernel_const_loop_store_before_load_inside(X):
 
 
 @triton.jit
+def kernel_predicate_loadstore_256(X):
+    """Predicate tiles round-trip through direct pld/pst with pb8 density."""
+    m = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(m)
+        tle.vstore(m, p)
+
+
+@triton.jit
+def kernel_predicate_widths(X):
+    """Lane count picks the predicate density: 64 -> pb32, 128 -> pb16."""
+    a = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    b = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        a64 = tle.dsa.subview(a, (0, ), (64, ), (1, ))
+        p64 = tle.vload(a64)
+        tle.vstore(a64, p64)
+        b128 = tle.dsa.subview(b, (0, ), (128, ), (1, ))
+        p128 = tle.vload(b128, dist="US")
+        tle.vstore(b128, p128)
+
+
+@triton.jit
+def kernel_predicate_ds_offset(X):
+    """DS predicate loads read 64 bytes; a 32-byte-offset subview is valid in a 96-byte root."""
+    m = tle.dsa.alloc((768, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        sub = tle.dsa.subview(m, (256, ), (256, ), (1, ))
+        p = tle.vload(sub, dist="DS")
+        tle.vstore(sub, p, dist="NORM_B8")
+
+
+@triton.jit
+def kernel_predicate_mask_use(X):
+    """A predicate tile loaded from UB can be consumed as a masked-store mask."""
+    m = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(tle.dsa.subview(m, (0, ), (64, ), (1, )))
+        v = tle.vload(x)
+        tle.vstore(x, v, mask=p)
+
+
+@triton.jit
+def kernel_predicate_small_alloc(X):
+    """A 64-bit predicate tile in an 8-byte allocation is too small for a 32-byte pld."""
+    m = tle.dsa.alloc((64, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(m)
+        tle.vstore(m, p)
+
+
+@triton.jit
+def kernel_predicate_misaligned_subview(X):
+    m = tle.dsa.alloc((512, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        sub = tle.dsa.subview(m, (64, ), (256, ), (1, ))
+        p = tle.vload(sub)
+        tle.vstore(sub, p)
+
+
+@triton.jit
+def kernel_predicate_bad_width(X):
+    m = tle.dsa.alloc((32, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(m)
+        tle.vstore(m, p)
+
+
+@triton.jit
+def kernel_predicate_load_index(X):
+    m = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        idx = tl.arange(0, 256)
+        p = tle.vload(m, idx)
+        tle.vstore(m, p)
+
+
+@triton.jit
+def kernel_predicate_bad_load_dist(X):
+    m = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(m, dist="BRC_B32")
+        tle.vstore(m, p)
+
+
+@triton.jit
+def kernel_predicate_store_mask(X):
+    m = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(m)
+        tle.vstore(m, p, mask=p)
+
+
+@triton.jit
+def kernel_predicate_bad_store_dist(X):
+    m = tle.dsa.alloc((256, ), tl.int1, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        p = tle.vload(m)
+        tle.vstore(m, p, dist="ONEPT_B8")
+
+
+@triton.jit
 def kernel_unsupported(X, O):
     """An op outside the register whitelist must be rejected, not miscompiled."""
     x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -1437,6 +1540,67 @@ def test_tile_simd_dist_table_matches_flir_whitelists():
     store_flir = names(flir_src, "static bool isKnownStoreDist")
     assert load_table == load_flir
     assert store_table == store_flir
+
+
+def test_lowering_predicate_tile_roundtrip():
+    """Predicate tiles lower directly to ave.hir vload/masked_store with pb8."""
+    mlir = compile_and_lower(kernel_predicate_loadstore_256, {"X": "*fp32"})
+    assert "ave.hir.vload <NORM>" in mlir
+    assert "ave.hir.masked_store <NORM_B8>" in mlir
+    assert "functionType = #ave.func_dist_type<pb8>" in mlir
+    assert "vector<256xi1>" in mlir
+    assert "tensor<" not in mlir
+    assert "vector.transfer_read" not in mlir
+    assert "vector.transfer_write" not in mlir
+
+
+def test_lowering_predicate_tile_widths_and_hints():
+    """Lane count selects pb32/pb16 and US/DS map onto the plds mask dist."""
+    mlir = compile_and_lower(kernel_predicate_widths, {"X": "*fp32"})
+    assert "ave.hir.vload <NORM>" in mlir
+    assert "ave.hir.vload <US>" in mlir
+    assert "functionType = #ave.func_dist_type<pb32>" in mlir
+    assert "functionType = #ave.func_dist_type<pb16>" in mlir
+    assert "vector<64xi1>" in mlir
+    assert "vector<128xi1>" in mlir
+
+    mlir = compile_and_lower(kernel_predicate_ds_offset, {"X": "*fp32"})
+    assert "ave.hir.vload <DS>" in mlir
+    assert "functionType = #ave.func_dist_type<pb8>" in mlir
+    assert "ave.hir.masked_store <NORM_B8>" in mlir
+    assert "memref.subview" in mlir
+
+
+def test_lowering_predicate_tile_as_mask():
+    """A predicate tile loaded from UB feeds a normal masked store as a mask."""
+    mlir = compile_and_lower(kernel_predicate_mask_use, {"X": "*fp32"})
+    assert "ave.hir.vload <NORM>" in mlir
+    assert "functionType = #ave.func_dist_type<pb32>" in mlir
+    assert "vector.transfer_write" in mlir
+    assert "tile.vload" not in mlir and "tile.vstore" not in mlir
+
+
+def test_lowering_predicate_tile_validation(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_predicate_small_alloc, {"X": "*fp32"})
+    err = capfd.readouterr().err
+    assert "load needs 256 readable bits behind the tile base" in err
+    assert "only 64 readable bits remain" in err
+
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_predicate_misaligned_subview, {"X": "*fp32"})
+    assert "not 32-byte aligned (rule V4)" in capfd.readouterr().err
+
+    with pytest.raises(Exception, match="predicate tile must have 64, 128, or 256"):
+        compile_and_lower(kernel_predicate_bad_width, {"X": "*fp32"})
+    with pytest.raises(Exception, match="predicate tile takes no index"):
+        compile_and_lower(kernel_predicate_load_index, {"X": "*fp32"})
+    with pytest.raises(Exception, match="predicate tile only supports NORM, US, or DS"):
+        compile_and_lower(kernel_predicate_bad_load_dist, {"X": "*fp32"})
+    with pytest.raises(Exception, match="predicate tile is unmasked"):
+        compile_and_lower(kernel_predicate_store_mask, {"X": "*fp32"})
+    with pytest.raises(Exception, match="predicate tile only supports dist='NORM_B8'"):
+        compile_and_lower(kernel_predicate_bad_store_dist, {"X": "*fp32"})
 
 
 def test_lowering_rejects_unsupported_ops():

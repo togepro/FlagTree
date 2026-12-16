@@ -37,6 +37,23 @@ bool isRegisterElementwise(Operation *op) {
              math::AbsIOp, math::RoundOp, math::FmaOp>(op);
 }
 
+/// Predicate tiles are bit-packed in UB; their lane count selects the AVE
+/// predicate density (`pb8` = 256 lanes, `pb16` = 128, `pb32` = 64).
+std::optional<hivmave::FunctionDistType> getPredicateDensity(MemRefType type) {
+  if (!type.getElementType().isInteger(1))
+    return std::nullopt;
+  switch (type.getNumElements()) {
+  case 256:
+    return hivmave::FunctionDistType::PB8;
+  case 128:
+    return hivmave::FunctionDistType::PB16;
+  case 64:
+    return hivmave::FunctionDistType::PB32;
+  default:
+    return std::nullopt;
+  }
+}
+
 /// The register combining kind for a reduction's combiner op, or nothing.
 std::optional<vector::CombiningKind> getCombiningKind(Operation *combiner) {
   if (isa<arith::AddFOp, arith::AddIOp>(combiner))
@@ -109,7 +126,23 @@ Value TileSimdLowering::getAllTrueGatherMask(Location loc, int64_t lanes) {
   return mask;
 }
 
-Value TileSimdLowering::getAllTruePredicate(Location loc, VectorType type) {
+Value TileSimdLowering::getAllTruePredicate(
+    Location loc, VectorType type,
+    std::optional<hivmave::FunctionDistType> density) {
+  if (density) {
+    auto it = allTrueDensityPredicates.find(type);
+    if (it != allTrueDensityPredicates.end())
+      return it->second;
+    OpBuilder builder(entryBlock, entryBlock->begin());
+    Value predicate = builder.create<VFPgeOp>(
+        loc, type,
+        PgePatternAttr::get(builder.getContext(), PgePattern::ALL));
+    predicate.getDefiningOp()->setAttr(
+        "functionType",
+        FunctionDistTypeAttr::get(builder.getContext(), *density));
+    allTrueDensityPredicates[type] = predicate;
+    return predicate;
+  }
   auto it = allTruePredicates.find(type);
   if (it != allTruePredicates.end())
     return it->second;
@@ -351,6 +384,51 @@ LogicalResult TileSimdLowering::lowerLoad(
   VectorType regType = toRegisterType(tensor);
   VectorType tileVecType = toTileVectorType(*memref);
   Value zero = getZeroIndex(loc);
+  if (memref->getElementType().isInteger(1)) {
+    if (load.getIndex())
+      return load.emitOpError(
+          "predicate tile load takes no index; pld is not a gather");
+    if (memref->getRank() != 1)
+      return load.emitOpError("predicate tile load requires a rank-1 tile");
+    if (!hasContiguousLayout(*memref))
+      return load.emitOpError(
+          "predicate tile load requires a contiguous tile");
+    auto density = getPredicateDensity(*memref);
+    if (!density)
+      return load.emitOpError()
+             << "predicate tile must have 64, 128, or 256 elements "
+                "(pb32/pb16/pb8), got "
+             << memref->getNumElements();
+    LoadDist pattern = LoadDist::NORM;
+    int64_t requiredReadBits = 256;
+    if (StringAttr dist = load.getDistAttr()) {
+      StringRef value = dist.getValue();
+      if (value == "NORM") {
+        pattern = LoadDist::NORM;
+      } else if (value == "US") {
+        pattern = LoadDist::US;
+      } else if (value == "DS") {
+        pattern = LoadDist::DS;
+        requiredReadBits = 512;
+      } else {
+        return load.emitOpError()
+               << "predicate tile load only supports NORM, US, or DS dist "
+                  "hints";
+      }
+    }
+    if (failed(checkRegisterReadable(load, tile, *memref, requiredReadBits,
+                                     &traceCache)))
+      return failure();
+    SmallVector<Value> indices{zero};
+    auto read = builder.create<VFLoadOp>(
+        loc, regType, LoadDistAttr::get(load.getContext(), pattern), tile,
+        ValueRange(indices));
+    read->setAttr("functionType",
+                  FunctionDistTypeAttr::get(load.getContext(), *density));
+    registers.map(load.getResult(), read.getResult(0));
+    replaced.push_back(load);
+    return success();
+  }
   if (Value logicalIndex = load.getIndex()) {
     if (load.getDistAttr())
       return load.emitOpError("a dist hint cannot be combined with an indexed load");
@@ -445,6 +523,43 @@ LogicalResult TileSimdLowering::lowerStore(
     value = registers.lookupOrDefault(logical);
   }
   VectorType tileVecType = toTileVectorType(*memref);
+  if (memref->getElementType().isInteger(1)) {
+    if (store.getIndex())
+      return store.emitOpError("predicate tile store takes no index");
+    if (store.getMask())
+      return store.emitOpError(
+          "predicate tile store is unmasked and takes no mask");
+    if (!isa<RankedTensorType>(logical.getType()) ||
+        !isa<VectorType>(value.getType()))
+      return store.emitOpError(
+          "predicate tile store requires a predicate tensor value");
+    if (memref->getRank() != 1)
+      return store.emitOpError("predicate tile store requires a rank-1 tile");
+    if (!hasContiguousLayout(*memref))
+      return store.emitOpError(
+          "predicate tile store requires a contiguous tile");
+    auto density = getPredicateDensity(*memref);
+    if (!density)
+      return store.emitOpError()
+             << "predicate tile must have 64, 128, or 256 elements "
+                "(pb32/pb16/pb8), got "
+             << memref->getNumElements();
+    if (StringAttr dist = store.getDistAttr()) {
+      if (dist.getValue() != "NORM_B8")
+        return store.emitOpError()
+               << "predicate tile store only supports NORM_B8 or no dist "
+                  "hint";
+    }
+    Value stored = asTileVector(builder, loc, value, tileVecType);
+    Value predicate = getAllTruePredicate(loc, tileVecType, density);
+    SmallVector<Value> indices{getZeroIndex(loc)};
+    auto masked = builder.create<VFMaskedStoreOp>(
+        loc, StoreDist::NORM_B8, tile, ValueRange(indices), predicate, stored);
+    masked->setAttr("functionType",
+                    FunctionDistTypeAttr::get(store.getContext(), *density));
+    replaced.push_back(store);
+    return success();
+  }
   Value flatValue = value;
   if (!isa<VectorType>(value.getType())) {
     flatValue = builder.create<vector::BroadcastOp>(

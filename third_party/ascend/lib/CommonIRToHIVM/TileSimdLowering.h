@@ -80,7 +80,9 @@ private:
   Value getZeroScalar(Location loc, Type type);
   Value getZeroVector(Location loc, VectorType type);
   Value getAllTrueGatherMask(Location loc, int64_t lanes);
-  Value getAllTruePredicate(Location loc, VectorType type);
+  Value getAllTruePredicate(
+      Location loc, VectorType type,
+      std::optional<hivmave::FunctionDistType> density = std::nullopt);
 
   scope::ScopeOp scopeOp;
   Block *entryBlock = nullptr;
@@ -91,6 +93,7 @@ private:
   DenseMap<Type, Value> zeroVectors;
   DenseMap<int64_t, Value> allTrueMasks;
   DenseMap<Type, Value> allTruePredicates;
+  DenseMap<Type, Value> allTrueDensityPredicates;
 };
 
 } // namespace mlir::triton::simd_scope
