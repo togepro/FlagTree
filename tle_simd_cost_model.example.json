@@ -1,7 +1,0 @@
-{
-  "vectorRegisters": 32,
-  "spillStoreCost": 1.0,
-  "spillReloadCost": 1.0,
-  "membarCost": 1.0,
-  "rematerializeLoadCost": 1.0
-}

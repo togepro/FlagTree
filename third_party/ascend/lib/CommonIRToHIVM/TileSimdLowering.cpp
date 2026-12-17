@@ -3,7 +3,6 @@
 #include "TileSimdLowering.h"
 #include "TileSimdBarrierAnalysis.h"
 #include "TileSimdDist.h"
-#include "TileSimdSpillCostModel.h"
 #include "TileSimdUtils.h"
 #include "ascend/include/CommonIRToHIVM/SimdScopeUtils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
@@ -995,7 +994,6 @@ LogicalResult TileSimdLowering::run() {
   if (failed(lowerBody()))
     return failure();
   insertStoreLoadBarriers(*entryBlock);
-  applySpillModel(scopeOp);
   markVectorFunction();
   return success();
 }
