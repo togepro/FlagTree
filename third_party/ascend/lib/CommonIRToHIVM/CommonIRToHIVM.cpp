@@ -44,11 +44,13 @@
 #include "ascend/include/CommonIRToHIVM/Passes.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -116,6 +118,10 @@ static hivm::AddressSpace mapMemSpaceToHIVM(tile::MemorySpace tileSpace) {
     return hivm::AddressSpace::L0C;
   case tile::MemorySpace::UB:
     return hivm::AddressSpace::UB;
+  case tile::MemorySpace::BT:
+    return hivm::AddressSpace::BiasBUF;
+  case tile::MemorySpace::FB:
+    return hivm::AddressSpace::FixBUF;
   // Generic GPU memory spaces (Global/Shared/Local/Register) have no HIVM
   // counterpart and should never reach this lowering pass.
   case tile::MemorySpace::Global:
@@ -167,7 +173,17 @@ static Value getAsMemRef(Value val, PatternRewriter &rewriter) {
     targetTy = convertBufToMemRef(bufTy);
   else if (auto tensorTy = dyn_cast<tile::TensorType>(val.getType()))
     targetTy = convertTensorToMemRef(tensorTy);
-  else if (auto rankedTy = dyn_cast<RankedTensorType>(val.getType())) {
+  else if (auto viewTy = dyn_cast<mlir::tv::TensorViewType>(val.getType())) {
+    auto gmSpace = hivm::AddressSpaceAttr::get(
+        val.getType().getContext(), hivm::AddressSpace::GM);
+    MemRefLayoutAttrInterface layout;
+    auto strides = viewTy.getStrides();
+    if (!strides.empty())
+      layout = StridedLayoutAttr::get(
+          val.getType().getContext(), ShapedType::kDynamic, strides);
+    targetTy = MemRefType::get(viewTy.getShape(), viewTy.getElementType(),
+                               layout, gmSpace);
+  } else if (auto rankedTy = dyn_cast<RankedTensorType>(val.getType())) {
     auto elemTy = rankedTy.getElementType();
     if (auto ptrElemTy = dyn_cast<triton::PointerType>(elemTy)) {
       auto gmSpace = hivm::AddressSpaceAttr::get(val.getType().getContext(),
@@ -366,6 +382,234 @@ struct TileToTensorEliminate : OpRewritePattern<tile::ToTensorOp> {
 };
 
 // =============================================================================
+// DMA route helpers (tile.copy -> HIVM DMA ops)
+// =============================================================================
+static std::optional<hivm::AddressSpace> getEndpointAddressSpace(Value value) {
+  Type ty = value.getType();
+  if (auto memref = dyn_cast<MemRefType>(ty)) {
+    if (auto attr = dyn_cast_or_null<hivm::AddressSpaceAttr>(
+            memref.getMemorySpace()))
+      return attr.getAddressSpace();
+    return std::nullopt;
+  }
+  if (auto view = dyn_cast<mlir::tv::TensorViewType>(ty))
+    return hivm::AddressSpace::GM;
+  if (auto buf = dyn_cast<tile::BufType>(ty)) {
+    switch (buf.getMemorySpace()) {
+    case tile::MemorySpace::GM:
+      return hivm::AddressSpace::GM;
+    case tile::MemorySpace::L1:
+      return hivm::AddressSpace::L1;
+    case tile::MemorySpace::L0A:
+      return hivm::AddressSpace::L0A;
+    case tile::MemorySpace::L0B:
+      return hivm::AddressSpace::L0B;
+    case tile::MemorySpace::L0C:
+      return hivm::AddressSpace::L0C;
+    case tile::MemorySpace::UB:
+      return hivm::AddressSpace::UB;
+    case tile::MemorySpace::BT:
+      return hivm::AddressSpace::BiasBUF;
+    case tile::MemorySpace::FB:
+      return hivm::AddressSpace::FixBUF;
+    default:
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+static std::optional<Type> getEndpointElementType(Value value) {
+  Type ty = value.getType();
+  if (auto buf = dyn_cast<tile::BufType>(ty))
+    return buf.getElementType();
+  if (auto view = dyn_cast<mlir::tv::TensorViewType>(ty))
+    return view.getElementType();
+  if (auto shaped = dyn_cast<ShapedType>(ty))
+    return shaped.getElementType();
+  return std::nullopt;
+}
+
+static std::optional<SmallVector<int64_t>> getEndpointShape(Value value) {
+  Type ty = value.getType();
+  if (auto buf = dyn_cast<tile::BufType>(ty))
+    return SmallVector<int64_t>(buf.getShape().begin(), buf.getShape().end());
+  if (auto view = dyn_cast<mlir::tv::TensorViewType>(ty))
+    return SmallVector<int64_t>(view.getShape().begin(), view.getShape().end());
+  if (auto memref = dyn_cast<MemRefType>(ty))
+    return SmallVector<int64_t>(memref.getShape().begin(),
+                                memref.getShape().end());
+  return std::nullopt;
+}
+
+static hivm::FixpipeDMAModeAttr mapDmaMode(tile::DmaMode mode,
+                                           MLIRContext *ctx) {
+  switch (mode) {
+  case tile::DmaMode::NZ2NZ:
+    return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2NZ);
+  case tile::DmaMode::NZ2ND:
+    return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2ND);
+  case tile::DmaMode::NZ2DN:
+    return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2DN);
+  }
+  llvm_unreachable("unknown CommonIR dma mode");
+}
+
+static hivm::FixpipePreQuantModeAttr mapPreQuant(tile::PreQuantMode mode,
+                                                 MLIRContext *ctx) {
+  switch (mode) {
+  case tile::PreQuantMode::NoQuant:
+    return hivm::FixpipePreQuantModeAttr::get(ctx,
+                                              hivm::FixpipePreQuantMode::NO_QUANT);
+  case tile::PreQuantMode::F322F16:
+    return hivm::FixpipePreQuantModeAttr::get(ctx,
+                                              hivm::FixpipePreQuantMode::F322F16);
+  case tile::PreQuantMode::F322BF16:
+    return hivm::FixpipePreQuantModeAttr::get(
+        ctx, hivm::FixpipePreQuantMode::F322BF16);
+  case tile::PreQuantMode::S322I8:
+    return hivm::FixpipePreQuantModeAttr::get(ctx,
+                                              hivm::FixpipePreQuantMode::S322I8);
+  case tile::PreQuantMode::QF322F16Pre:
+    return hivm::FixpipePreQuantModeAttr::get(
+        ctx, hivm::FixpipePreQuantMode::QF322F16_PRE);
+  case tile::PreQuantMode::QF322BF16Pre:
+    return hivm::FixpipePreQuantModeAttr::get(
+        ctx, hivm::FixpipePreQuantMode::QF322BF16_PRE);
+  case tile::PreQuantMode::QF322F32Pre:
+    return hivm::FixpipePreQuantModeAttr::get(
+        ctx, hivm::FixpipePreQuantMode::QF322F32_PRE);
+  }
+  llvm_unreachable("unknown CommonIR pre-quant mode");
+}
+
+static hivm::FixpipePreReluModeAttr mapRelu(tile::ReluMode mode,
+                                            MLIRContext *ctx) {
+  switch (mode) {
+  case tile::ReluMode::None:
+    return hivm::FixpipePreReluModeAttr::get(ctx,
+                                             hivm::FixpipePreReluMode::NO_RELU);
+  case tile::ReluMode::Relu:
+    return hivm::FixpipePreReluModeAttr::get(
+        ctx, hivm::FixpipePreReluMode::NORMAL_RELU);
+  case tile::ReluMode::LeakyRelu:
+    return hivm::FixpipePreReluModeAttr::get(
+        ctx, hivm::FixpipePreReluMode::LEAKY_RELU);
+  case tile::ReluMode::Prelu:
+    return hivm::FixpipePreReluModeAttr::get(ctx,
+                                             hivm::FixpipePreReluMode::P_RELU);
+  }
+  llvm_unreachable("unknown CommonIR relu mode");
+}
+
+static hivm::FixpipeDualDstModeAttr mapUBSplit(tile::UBSplitMode mode,
+                                               MLIRContext *ctx) {
+  switch (mode) {
+  case tile::UBSplitMode::Single:
+    return {};
+  case tile::UBSplitMode::RowSplit:
+    return hivm::FixpipeDualDstModeAttr::get(ctx,
+                                             hivm::FixpipeDualDstMode::ROW_SPLIT);
+  case tile::UBSplitMode::ColumnSplit:
+    return hivm::FixpipeDualDstModeAttr::get(
+        ctx, hivm::FixpipeDualDstMode::COLUMN_SPLIT);
+  }
+  llvm_unreachable("unknown CommonIR ub_split");
+}
+
+static hivm::FixpipeSubBlockAttr mapSubBlock(tile::SubBlock subblock,
+                                             MLIRContext *ctx) {
+  switch (subblock) {
+  case tile::SubBlock::Sub0:
+    return hivm::FixpipeSubBlockAttr::get(ctx,
+                                          hivm::FixpipeSubBlock::SUB_BLOCK_0);
+  case tile::SubBlock::Sub1:
+    return hivm::FixpipeSubBlockAttr::get(ctx,
+                                          hivm::FixpipeSubBlock::SUB_BLOCK_1);
+  }
+  llvm_unreachable("unknown CommonIR sub-block");
+}
+
+static hivm::AtomicKindAttr mapAtomic(tile::AtomicKind kind, MLIRContext *ctx) {
+  switch (kind) {
+  case tile::AtomicKind::None:
+    return hivm::AtomicKindAttr::get(ctx, hivm::AtomicKind::NONE);
+  case tile::AtomicKind::Add:
+    return hivm::AtomicKindAttr::get(ctx, hivm::AtomicKind::ADD);
+  case tile::AtomicKind::Max:
+    return hivm::AtomicKindAttr::get(ctx, hivm::AtomicKind::MAX);
+  case tile::AtomicKind::Min:
+    return hivm::AtomicKindAttr::get(ctx, hivm::AtomicKind::MIN);
+  }
+  llvm_unreachable("unknown CommonIR atomic kind");
+}
+
+static hivm::FixpipeDMAModeAttr deriveFixpipeDmaMode(Value src, Value dst,
+                                                     MLIRContext *ctx) {
+  auto dstShape = getEndpointShape(dst);
+  if (!dstShape)
+    return {};
+  if (dstShape->size() == 4)
+    return hivm::FixpipeDMAModeAttr::get(ctx,
+                                         hivm::FixpipeDMAMode::NZ2NZ);
+  if (dstShape->size() == 2) {
+    auto srcShape = getEndpointShape(src);
+    if (srcShape) {
+      SmallVector<int64_t> logical;
+      if (srcShape->size() == 2)
+        logical = *srcShape;
+      else if (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
+               (*srcShape)[3] == 16)
+        logical = {(*srcShape)[1] * (*srcShape)[2],
+                   (*srcShape)[0] * (*srcShape)[3]};
+      if (logical.size() == 2) {
+        if (*dstShape == SmallVector<int64_t>{logical[0], logical[1]})
+          return hivm::FixpipeDMAModeAttr::get(
+              ctx, hivm::FixpipeDMAMode::NZ2ND);
+        if (logical[0] != logical[1] &&
+            *dstShape == SmallVector<int64_t>{logical[1], logical[0]})
+          return hivm::FixpipeDMAModeAttr::get(
+              ctx, hivm::FixpipeDMAMode::NZ2DN);
+      }
+    }
+    return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2ND);
+  }
+  return {};
+}
+
+static hivm::FixpipePreQuantModeAttr
+derivePreQuant(Value src, Value dst, bool hasQuantScale, MLIRContext *ctx) {
+  auto srcElem = getEndpointElementType(src);
+  auto dstElem = getEndpointElementType(dst);
+  if (!srcElem || !dstElem)
+    return hivm::FixpipePreQuantModeAttr::get(
+        ctx, hivm::FixpipePreQuantMode::NO_QUANT);
+  if (hasQuantScale) {
+    if (srcElem->isF32() && dstElem->isF16())
+      return hivm::FixpipePreQuantModeAttr::get(
+          ctx, hivm::FixpipePreQuantMode::QF322F16_PRE);
+    if (srcElem->isF32() && dstElem->isBF16())
+      return hivm::FixpipePreQuantModeAttr::get(
+          ctx, hivm::FixpipePreQuantMode::QF322BF16_PRE);
+    if (srcElem->isF32() && dstElem->isF32())
+      return hivm::FixpipePreQuantModeAttr::get(
+          ctx, hivm::FixpipePreQuantMode::QF322F32_PRE);
+  } else {
+    if (srcElem->isF32() && dstElem->isF16())
+      return hivm::FixpipePreQuantModeAttr::get(
+          ctx, hivm::FixpipePreQuantMode::F322F16);
+    if (srcElem->isF32() && dstElem->isBF16())
+      return hivm::FixpipePreQuantModeAttr::get(
+          ctx, hivm::FixpipePreQuantMode::F322BF16);
+    if (srcElem->isInteger(32) && dstElem->isInteger(8))
+      return hivm::FixpipePreQuantModeAttr::get(
+          ctx, hivm::FixpipePreQuantMode::S322I8);
+  }
+  return hivm::FixpipePreQuantModeAttr::get(
+      ctx, hivm::FixpipePreQuantMode::NO_QUANT);
+}
+
+// =============================================================================
 // Step 3: tile.copy → hivm.copy / memref.copy
 //   - tile.* source  → hivm.copy (on-chip buffer DMA)
 //   - !tt.ptr source → memref.copy (GM→local DMA; later passes lower it)
@@ -387,15 +631,194 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
       return success();
     }
 
-    Value srcMem = getAsMemRef(src, rewriter);
-    Value dstMem = getAsMemRef(dst, rewriter);
     if (isTritonPointerLike(src.getType())) {
+      Value srcMem = getAsMemRef(src, rewriter);
+      Value dstMem = getAsMemRef(dst, rewriter);
       rewriter.replaceOpWithNewOp<memref::CopyOp>(op, srcMem, dstMem);
       return success();
     }
-    rewriter.create<hivm::CopyOp>(op.getLoc(), TypeRange{}, srcMem, dstMem);
-    rewriter.eraseOp(op);
-    return success();
+
+    auto srcSpace = getEndpointAddressSpace(src);
+    auto dstSpace = getEndpointAddressSpace(dst);
+    if (!srcSpace || !dstSpace)
+      return op.emitOpError("tile.copy endpoints must be local buffers, a base "
+                            "tensor_view, or legacy pointers");
+
+    Value srcMem = getAsMemRef(src, rewriter);
+    Value dstMem = getAsMemRef(dst, rewriter);
+    Location loc = op.getLoc();
+    MLIRContext *ctx = op.getContext();
+
+    auto finish = [&]() -> LogicalResult {
+      rewriter.eraseOp(op);
+      return success();
+    };
+
+    // GM -> UB: hivm.load with optional eviction policy.
+    if (*srcSpace == hivm::AddressSpace::GM &&
+        *dstSpace == hivm::AddressSpace::UB) {
+      auto load = rewriter.create<hivm::LoadOp>(loc, TypeRange{}, srcMem,
+                                                dstMem);
+      if (auto policyAttr = op.getCachePolicyAttr()) {
+        switch (policyAttr.getValue()) {
+        case tile::L2CachePolicy::Default:
+          break;
+        case tile::L2CachePolicy::EvictFirst:
+          load->setAttr("eviction_policy", hivm::EvictionPolicyAttr::get(
+                                               ctx, hivm::EvictionPolicy::EvictFirst));
+          break;
+        case tile::L2CachePolicy::EvictLast:
+          load->setAttr("eviction_policy", hivm::EvictionPolicyAttr::get(
+                                               ctx, hivm::EvictionPolicy::EvictLast));
+          break;
+        case tile::L2CachePolicy::NoAllocate:
+          return op.emitOpError(
+              "cache_policy=no_allocate is not supported on GM->UB");
+        }
+      }
+      return finish();
+    }
+
+    // UB -> GM: hivm.store with optional atomic kind.
+    if (*srcSpace == hivm::AddressSpace::UB &&
+        *dstSpace == hivm::AddressSpace::GM) {
+      auto store = rewriter.create<hivm::StoreOp>(loc, TypeRange{}, srcMem,
+                                                  dstMem);
+      if (auto atomicAttr = op.getAtomicAttr()) {
+        auto kind = mapAtomic(atomicAttr.getValue(), ctx);
+        if (atomicAttr.getValue() != tile::AtomicKind::None)
+          store->setAttr("atomic_kind", kind);
+      }
+      return finish();
+    }
+
+    // GM -> L1: nd2nz (data) or load_scale (mx_scale).
+    if (*srcSpace == hivm::AddressSpace::GM &&
+        *dstSpace == hivm::AddressSpace::L1) {
+      if (op.getMxScaleAttr()) {
+        rewriter.create<hivm::LoadMXScaleOp>(loc, TypeRange{}, srcMem, dstMem,
+                                             /*is_transposed=*/false);
+        return finish();
+      }
+      auto nd2nz = rewriter.create<hivm::ND2NZOp>(
+          loc, TypeRange{}, srcMem, dstMem, UnitAttr::get(ctx));
+      if (auto policyAttr = op.getCachePolicyAttr()) {
+        int32_t mode = -1;
+        switch (policyAttr.getValue()) {
+        case tile::L2CachePolicy::Default:
+          break;
+        case tile::L2CachePolicy::EvictFirst:
+          mode = 0;
+          break;
+        case tile::L2CachePolicy::EvictLast:
+          mode = 1;
+          break;
+        case tile::L2CachePolicy::NoAllocate:
+          mode = 4;
+          break;
+        }
+        if (mode >= 0)
+          nd2nz->setAttr("l2_cache_mode",
+                         IntegerAttr::get(IntegerType::get(ctx, 32), mode));
+      }
+      return finish();
+    }
+
+    // UB -> L1: hivm.copy.
+    if (*srcSpace == hivm::AddressSpace::UB &&
+        *dstSpace == hivm::AddressSpace::L1) {
+      rewriter.create<hivm::CopyOp>(loc, TypeRange{}, srcMem, dstMem);
+      return finish();
+    }
+
+    // L1 -> UB: hivm.l12ub.
+    if (*srcSpace == hivm::AddressSpace::L1 &&
+        *dstSpace == hivm::AddressSpace::UB) {
+      rewriter.create<hivm::L12UBOp>(loc, TypeRange{}, srcMem, dstMem,
+                                     static_cast<uint64_t>(0));
+      return finish();
+    }
+
+    // L1 -> L0A / L0B: hivm.l12l0.
+    if (*srcSpace == hivm::AddressSpace::L1 &&
+        (*dstSpace == hivm::AddressSpace::L0A ||
+         *dstSpace == hivm::AddressSpace::L0B)) {
+      bool transposed = static_cast<bool>(op.getTransposeAttr());
+      rewriter.create<hivm::L12L0Op>(loc, srcMem, dstMem, transposed);
+      return finish();
+    }
+
+    // L1 -> BT: hivm.l12bt with static n.
+    if (*srcSpace == hivm::AddressSpace::L1 &&
+        *dstSpace == hivm::AddressSpace::BiasBUF) {
+      int64_t n = 0;
+      if (auto biasAttr = op.getBiasLenAttr()) {
+        n = biasAttr.getInt();
+      } else if (auto shape = getEndpointShape(src); shape && !shape->empty()) {
+        n = shape->back();
+      }
+      if (n <= 0)
+        return op.emitOpError("L1->BT requires a static positive bias_len");
+      Value nValue =
+          rewriter.create<arith::ConstantIndexOp>(loc, static_cast<int64_t>(n));
+      rewriter.create<hivm::L12BTOp>(loc, Type(), srcMem, dstMem, nValue);
+      return finish();
+    }
+
+    // L0C -> GM / UB / L1: hivm.fixpipe.
+    if (*srcSpace == hivm::AddressSpace::L0C &&
+        (*dstSpace == hivm::AddressSpace::GM ||
+         *dstSpace == hivm::AddressSpace::UB ||
+         *dstSpace == hivm::AddressSpace::L1)) {
+      auto fp = op.getFixpipeAttr();
+      hivm::FixpipeDMAModeAttr dmaMode;
+      if (fp && fp.getDmaMode())
+        dmaMode = mapDmaMode(fp.getDmaMode().getValue(), ctx);
+      else
+        dmaMode = deriveFixpipeDmaMode(src, dst, ctx);
+      if (!dmaMode)
+        return op.emitOpError("cannot derive dma_mode for fixpipe destination");
+
+      Value quantScale = op.getQuantScale();
+      hivm::FixpipePreQuantModeAttr preQuant;
+      if (fp && fp.getPreQuant())
+        preQuant = mapPreQuant(fp.getPreQuant().getValue(), ctx);
+      else
+        preQuant = derivePreQuant(src, dst, static_cast<bool>(quantScale), ctx);
+      hivm::FixpipePreReluModeAttr preRelu =
+          hivm::FixpipePreReluModeAttr::get(ctx,
+                                            hivm::FixpipePreReluMode::NO_RELU);
+      if (fp && fp.getRelu())
+        preRelu = mapRelu(fp.getRelu().getValue(), ctx);
+
+      hivm::FixpipeDualDstModeAttr dualAttr;
+      hivm::FixpipeSubBlockAttr subBlockAttr;
+      BoolAttr channelSplitAttr;
+      BoolAttr c0PadAttr;
+      if (fp) {
+        if (auto split = fp.getUbSplit())
+          dualAttr = mapUBSplit(split.getValue(), ctx);
+        if (!dualAttr && fp.getUbSubBlock())
+          subBlockAttr = mapSubBlock(fp.getUbSubBlock().getValue(), ctx);
+        if (*dstSpace == hivm::AddressSpace::L1) {
+          channelSplitAttr = fp.getSplitChannels();
+          c0PadAttr = fp.getPadC0();
+        }
+      }
+      rewriter.create<hivm::FixpipeOp>(
+          loc, TypeRange{}, srcMem, dstMem, dmaMode, dualAttr, subBlockAttr,
+          preQuant, preRelu, channelSplitAttr, c0PadAttr, quantScale);
+      return finish();
+    }
+
+    // Preserve existing UB -> UB local copy behavior.
+    if (*srcSpace == hivm::AddressSpace::UB &&
+        *dstSpace == hivm::AddressSpace::UB) {
+      rewriter.create<hivm::CopyOp>(loc, TypeRange{}, srcMem, dstMem);
+      return finish();
+    }
+
+    return op.emitOpError("unsupported DMA copy route");
   }
 };
 
@@ -782,7 +1205,7 @@ void CommonIRToHIVMPass::runOnOperation() {
   auto module = getOperation();
   if (module
           .walk([](tile::CopyOp op) {
-            if (op->getNumOperands() == 2)
+            if (op.getPredication().empty())
               return WalkResult::advance();
             op.emitError("masked tile.copy is not supported by HIVM lowering");
             return WalkResult::interrupt();

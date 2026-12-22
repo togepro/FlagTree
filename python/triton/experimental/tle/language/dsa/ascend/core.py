@@ -11,6 +11,8 @@ L1 = ascend_address_space.L1
 L0A = ascend_address_space.L0A
 L0B = ascend_address_space.L0B
 L0C = ascend_address_space.L0C
+BT = ascend_address_space.BT
+FB = ascend_address_space.FB
 
 sub_vec_id = sub_vec_id
 sub_vec_num = sub_vec_num

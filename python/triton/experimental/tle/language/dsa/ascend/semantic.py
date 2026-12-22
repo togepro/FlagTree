@@ -180,9 +180,31 @@ def tile_alloc(etype: tl.dtype, shape: List[tl.constexpr], address_space: addres
 
 
 def tile_copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, builder: ir.builder):
-    """Copy data using tile.copy."""
+    """Copy data using tile.copy (low-level raw helper, no route validation)."""
     shape = [scalar_constant(x, tl.int32, builder) for x in shape]
     builder.create_tile_copy(src.handle, dst.handle, [s.handle for s in shape], inter_no_alias)
+
+
+def copy_route(src, dst, inter_no_alias: bool, attrs: dict, quant_scale_handle, builder: ir.builder):
+    """Emit a route-aware tile.copy with Optional CopyParams attributes."""
+    builder.create_tile_copy_route(
+        src.handle,
+        dst.handle,
+        inter_no_alias,
+        attrs["cache_policy"],
+        bool(attrs["mx_scale"]),
+        bool(attrs["transpose"]),
+        attrs["bias_len"],
+        attrs["dma_mode"],
+        attrs["pre_quant"],
+        attrs["relu"],
+        quant_scale_handle,
+        attrs["split_channels"],
+        attrs["pad_c0"],
+        attrs["ub_split"],
+        attrs["ub_sub_block"],
+        attrs["atomic"],
+    )
 
 
 def tile_store_tensor(tensor: tl.tensor, dst: buffer, builder: ir.builder):

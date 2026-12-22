@@ -4,10 +4,14 @@ import triton.language.core as tl
 from triton.language.core import (_unwrap_if_constexpr, tensor, constexpr)
 
 from typing import List, TypeVar
+import warnings
 from functools import wraps
 
 from . import semantic as tle_semantic
 from .types import address_space, buffer
+from . import dma as _dma
+from .dma import (L2CachePolicy, ReluMode, FixpipeDMAMode, UBSplitMode, SubBlock,
+                  AtomicKind, CopyParams)
 
 T = TypeVar("T")
 
@@ -311,17 +315,52 @@ def from_buffer_to_tensor_pointer(src: buffer, _semantic=None) -> tl.tensor:
 
 
 @builtin
-def copy(src, dst, shape, inter_no_alias=None, _semantic=None):
-    """Copy data from `src` to `dst` shaped by `shape`.
+def copy(src, dst, shape=None, inter_no_alias=None, *, params=None, _semantic=None):
+    """Copy data from `src` to `dst`.
 
-    :param inter_no_alias: If True, the copy is annotated as no aliasing between different iterations.
+    For local buffer / base TensorView endpoints this is a route-aware DMA copy
+    driven by ``CopyParams``. For legacy pointer/pointer-tensor calls ``shape``
+    keeps the old path. ``inter_no_alias`` may also be set via
+    ``tle.dsa.hint(...)``.
     """
-    assert len(shape) != 0, "Can't deduce copy extents from args"
-
-    shape = _unwrap_if_constexpr(shape)
     if inter_no_alias is None:
         inter_no_alias = _current_hint("inter_no_alias", False)
-    inter_no_alias = _unwrap_if_constexpr(inter_no_alias)
+    inter_no_alias = bool(_unwrap_if_constexpr(inter_no_alias))
+
+    params = _unwrap_if_constexpr(params)
+    src_dma = _dma.is_dma_endpoint(src)
+    dst_dma = _dma.is_dma_endpoint(dst)
+    if src_dma and dst_dma:
+        if shape is not None:
+            warnings.warn(
+                "tle.dsa.copy: shape is ignored for buffer/TensorView endpoints; "
+                "the destination view defines the tile",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        attrs = _dma.normalize_copy_params(src, dst, params)
+        quant_scale_handle = None
+        if attrs["quant_scale"] is not None:
+            qs = _unwrap_if_constexpr(attrs["quant_scale"])
+            if isinstance(qs, tl.tensor):
+                qs_tensor = qs
+            else:
+                qs_tensor = _semantic.to_tensor(qs)
+            if qs_tensor.shape:
+                raise ValueError("CopyParams.quant_scale must be a scalar")
+            if qs_tensor.dtype != tl.float32:
+                qs_tensor = _semantic.cast(qs_tensor, tl.float32)
+            quant_scale_handle = qs_tensor.handle
+        tle_semantic.copy_route(src, dst, inter_no_alias, attrs,
+                                quant_scale_handle, _semantic.builder)
+        return
+
+    if params is not None:
+        raise ValueError(
+            "tle.dsa.copy: params/CopyParams require buffer or TensorView endpoints"
+        )
+    assert shape is not None and len(shape) != 0, "Can't deduce copy extents from args"
+    shape = _unwrap_if_constexpr(shape)
     tle_semantic.copy(src, dst, shape, inter_no_alias, _semantic.builder)
 
 
@@ -726,6 +765,13 @@ __all__ = [
     "Workspace",
     "alloc",
     "copy",
+    "CopyParams",
+    "L2CachePolicy",
+    "ReluMode",
+    "FixpipeDMAMode",
+    "UBSplitMode",
+    "SubBlock",
+    "AtomicKind",
     "pipeline",
     "parallel",
     "to_tensor",

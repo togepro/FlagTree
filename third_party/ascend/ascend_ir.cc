@@ -35,6 +35,7 @@
 #include "ascend/include/TritonToGraph/ProgramMappingScalarSpecialization.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "mlir/AsmParser/AsmParser.h"
@@ -513,6 +514,9 @@ void init_ascend_ir(py::module &&m) {
       .value("L0A", hivm::AddressSpace::L0A)
       .value("L0B", hivm::AddressSpace::L0B)
       .value("L0C", hivm::AddressSpace::L0C)
+      .value("GM", hivm::AddressSpace::GM)
+      .value("BT", hivm::AddressSpace::BiasBUF)
+      .value("FB", hivm::AddressSpace::FixBUF)
       .export_values();
 
   py::enum_<hivm::TCoreType>(m, "CoreType", py::module_local())
@@ -608,7 +612,7 @@ void init_ascend_ir(py::module &&m) {
     gDefaultAscendContext = &context;
     DialectRegistry registry;
     registry.insert<annotation::AnnotationDialect, mlir::hivm::HIVMDialect,
-                    scope::ScopeDialect>();
+                    scope::ScopeDialect, mlir::tv::TensorViewDialect>();
     // Standalone callers also use this loader before running the Ascend
     // lowering pipeline.
     mlir::func::registerInlinerExtension(registry);

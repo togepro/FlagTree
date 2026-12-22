@@ -11,6 +11,7 @@
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 #endif
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -51,6 +52,10 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     case mlir::hivm::AddressSpace::UB:
       return MS::UB;
+    case mlir::hivm::AddressSpace::BiasBUF:
+      return MS::BT;
+    case mlir::hivm::AddressSpace::FixBUF:
+      return MS::FB;
     default:
       return MS::UB;
     }
@@ -70,6 +75,10 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     if (name == "UB")
       return MS::UB;
+    if (name == "BT")
+      return MS::BT;
+    if (name == "FB")
+      return MS::FB;
   }
 #else
   if (auto as = llvm::dyn_cast_or_null<mlir::hivm::AddressSpaceAttr>(attr)) {
@@ -86,6 +95,10 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     case mlir::hivm::AddressSpace::UB:
       return MS::UB;
+    case mlir::hivm::AddressSpace::BiasBUF:
+      return MS::BT;
+    case mlir::hivm::AddressSpace::FixBUF:
+      return MS::FB;
     default:
       return MS::UB;
     }
@@ -105,6 +118,10 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     if (name == "UB")
       return MS::UB;
+    if (name == "BT")
+      return MS::BT;
+    if (name == "FB")
+      return MS::FB;
   }
 #endif
   return MS::UB;
@@ -443,7 +460,8 @@ void init_tle_dsa_ir(py::module &&m) {
   // Helper: load CommonIR dialect into context
   m.def("load_tile_dialects", [](MLIRContext &context) {
     DialectRegistry registry;
-    registry.insert<mlir::triton::tile::CommonIRDialect>();
+    registry.insert<mlir::triton::tile::CommonIRDialect,
+                    mlir::tv::TensorViewDialect>();
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });
@@ -531,6 +549,100 @@ void init_tle_dsa_ir(py::module &&m) {
                  /*dst_nz_layout=*/mlir::triton::tile::NZLayoutAttr(),
                  /*transpose=*/mlir::UnitAttr(),
                  /*comment=*/mlir::StringAttr());
+             if (inter_no_alias) {
+               op->setAttr("inter_no_alias",
+                           self.getBuilder().getBoolAttr(true));
+             }
+           })
+      // Route-aware tile.copy builder used by tle.dsa.copy. Optional arguments
+      // are passed as Python None from semantic.copy_route.
+      .def("create_tile_copy_route",
+           [](TritonOpBuilder &self, Value &src, Value &dst,
+              bool inter_no_alias,
+              std::optional<std::string> cache_policy,
+              bool mx_scale, bool transpose,
+              std::optional<int64_t> bias_len,
+              std::optional<std::string> dma_mode,
+              std::optional<std::string> pre_quant,
+              std::optional<std::string> relu,
+              std::optional<Value> quant_scale,
+              std::optional<bool> split_channels,
+              std::optional<bool> pad_c0,
+              std::optional<std::string> ub_split,
+              std::optional<std::string> ub_sub_block,
+              std::optional<std::string> atomic) -> void {
+             using namespace mlir::triton::tile;
+             auto *ctx = self.getBuilder().getContext();
+             auto bad = [](const std::string &what, const std::string &value) {
+               throw std::invalid_argument("unknown " + what + " '" + value + "'");
+             };
+             L2CachePolicyAttr cacheAttr;
+             if (cache_policy) {
+               auto v = symbolizeL2CachePolicy(*cache_policy);
+               if (!v) bad("cache_policy", *cache_policy);
+               cacheAttr = L2CachePolicyAttr::get(ctx, *v);
+             }
+             UnitAttr mxAttr = mx_scale ? UnitAttr::get(ctx) : UnitAttr();
+             UnitAttr transposeAttr = transpose ? UnitAttr::get(ctx) : UnitAttr();
+             IntegerAttr biasAttr;
+             if (bias_len)
+               biasAttr = self.getBuilder().getI64IntegerAttr(*bias_len);
+
+             DmaModeAttr dmaAttr;
+             if (dma_mode) {
+               auto v = symbolizeDmaMode(*dma_mode);
+               if (!v) bad("dma_mode", *dma_mode);
+               dmaAttr = DmaModeAttr::get(ctx, *v);
+             }
+             PreQuantModeAttr preQuantAttr;
+             if (pre_quant) {
+               auto v = symbolizePreQuantMode(*pre_quant);
+               if (!v) bad("pre_quant", *pre_quant);
+               preQuantAttr = PreQuantModeAttr::get(ctx, *v);
+             }
+             ReluModeAttr reluAttr;
+             if (relu) {
+               auto v = symbolizeReluMode(*relu);
+               if (!v) bad("relu", *relu);
+               reluAttr = ReluModeAttr::get(ctx, *v);
+             }
+             BoolAttr splitChannelsAttr;
+             if (split_channels)
+               splitChannelsAttr = self.getBuilder().getBoolAttr(*split_channels);
+             BoolAttr padC0Attr;
+             if (pad_c0)
+               padC0Attr = self.getBuilder().getBoolAttr(*pad_c0);
+             UBSplitModeAttr ubSplitAttr;
+             if (ub_split) {
+               auto v = symbolizeUBSplitMode(*ub_split);
+               if (!v) bad("ub_split", *ub_split);
+               ubSplitAttr = UBSplitModeAttr::get(ctx, *v);
+             }
+             SubBlockAttr subBlockAttr;
+             if (ub_sub_block) {
+               auto v = symbolizeSubBlock(*ub_sub_block);
+               if (!v) bad("ub_sub_block", *ub_sub_block);
+               subBlockAttr = SubBlockAttr::get(ctx, *v);
+             }
+             AtomicKindAttr atomicAttr;
+             if (atomic) {
+               auto v = symbolizeAtomicKind(*atomic);
+               if (!v) bad("atomic", *atomic);
+               atomicAttr = AtomicKindAttr::get(ctx, *v);
+             }
+             FixpipeParamsAttr fixpipeAttr;
+             if (dmaAttr || preQuantAttr || reluAttr || splitChannelsAttr ||
+                 padC0Attr || ubSplitAttr || subBlockAttr) {
+               fixpipeAttr = FixpipeParamsAttr::get(
+                   ctx, dmaAttr, preQuantAttr, reluAttr, splitChannelsAttr,
+                   padC0Attr, ubSplitAttr, subBlockAttr);
+             }
+             Value quantVal = quant_scale.value_or(Value());
+             auto op = self.create<mlir::triton::tile::CopyOp>(
+                 src, dst, mlir::ValueRange{}, quantVal,
+                 EngineAttr(), LayoutAttr(), NZLayoutAttr(), transposeAttr,
+                 StringAttr(), cacheAttr, mxAttr, biasAttr, atomicAttr,
+                 fixpipeAttr);
              if (inter_no_alias) {
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));

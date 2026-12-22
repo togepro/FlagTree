@@ -13,6 +13,7 @@ add_triton_library(CommonIRToHIVM
   LINK_LIBS
   CommonIRIR
   BiShengIRHIVMDialect
+  BiShengIRTensorViewDialect
   MLIRAVEDialect
   BiShengIRScopeDialect
   MLIRIR
