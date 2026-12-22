@@ -8,10 +8,10 @@ import pytest
 import triton
 import triton.language as tl
 import triton.experimental.tle as tle
-from triton.experimental.tle.language.dsa import (CopyParams, L2CachePolicy,
-                                                  ReluMode, FixpipeDMAMode,
-                                                  UBSplitMode, SubBlock,
-                                                  AtomicKind)
+from triton.experimental.tle.language.dsa.ascend import (CopyParams, L2CachePolicy,
+                                                         ReluMode, FixpipeDMAMode,
+                                                         UBSplitMode, SubBlock,
+                                                         AtomicKind)
 from triton.compiler.compiler import ASTSource
 from triton.compiler.code_generator import ast_to_ttir
 from triton._C.libtriton import ir
@@ -221,6 +221,14 @@ def k_bad_scale_pair(X):
     b = tle.dsa.alloc((16, 32), tl.int8, tle.dsa.ascend.UB)
     tle.dsa.copy(a, b, params=CopyParams(dma_mode=FixpipeDMAMode.NZ2ND,
                                          quant_scale=0.5))
+
+
+def test_copy_params_namespace():
+    from triton.experimental.tle.language import dsa
+    for name in ("CopyParams", "L2CachePolicy", "ReluMode", "FixpipeDMAMode", "UBSplitMode", "SubBlock", "AtomicKind"):
+        assert getattr(dsa.ascend, name) is globals()[name]
+        assert name not in dsa.__all__
+        assert not hasattr(dsa, name)
 
 
 def test_copy_params_defaults_none():

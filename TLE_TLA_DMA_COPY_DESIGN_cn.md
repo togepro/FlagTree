@@ -213,8 +213,8 @@ def copy(src, dst, shape=None, *, params=None, _semantic=None): ...
 * `shape`：仅兼容旧用法，只对没有视图携带 extent 的 pointer-tensor 路径有意义。
   buffer/TensorView 端点时被忽略（目标视图定义 tile）；两侧都不是 pointer 且传了
   `shape` 时给出弃用告警。
-* `params`：可选的 `CopyParams` dataclass（见下）。所有字段默认 `None`；`None` 表示
-  推导/省略/硬件默认。
+* `params`：可选的 `tle.dsa.ascend.CopyParams` dataclass（见下）。所有字段默认
+  `None`；`None` 表示推导/省略/硬件默认。
 * `_semantic`：与其它 `tle.dsa` 原语一样由 Triton builtin 包装注入。
 * `mask` / `other` **在 v1 暂缓**：在 `lowerScatteredLoad`/`lowerScatteredStore` 接通
   predication 之前，不作为 `tle.dsa.copy` 参数。现有通用 masked `tile.copy` IR 保持
@@ -225,12 +225,18 @@ def copy(src, dst, shape=None, *, params=None, _semantic=None): ...
 的弃用别名。现有 `tle.dsa.tile_copy` 保留为底层 raw helper，直接带 `shape` 和
 `inter_no_alias` 发出 `tile.copy`；它不是 route-aware 入口，也不增加 `CopyParams` 字段。
 
-### 3.2 `CopyParams` 及其枚举
+### 3.2 `tle.dsa.ascend.CopyParams` 及其枚举
 
-所有字段默认 `None`。`None` 表示"未提供"：由前端推导、省略属性或使用硬件默认值。
-按路由校验时只检查显式非 `None` 字段，所以默认值不会触发不适用路由的报错。
+公开的规范名称是 `tle.dsa.ascend.CopyParams` 及其枚举（`L2CachePolicy`、`ReluMode`、
+`FixpipeDMAMode`、`UBSplitMode`、`SubBlock`、`AtomicKind`）；它们是厂商私有类型，
+不从与厂商无关的 `tle.dsa` 命名空间再次导出。所有字段默认 `None`。`None` 表示
+"未提供"：由前端推导、省略属性或使用硬件默认值。按路由校验时只检查显式非 `None`
+字段，所以默认值不会触发不适用路由的报错。
 
 ```python
+from triton.experimental.tle.language.dsa import ascend
+
+# 规范名称：ascend.CopyParams、ascend.L2CachePolicy、...
 from enum import Enum
 
 class L2CachePolicy(Enum):

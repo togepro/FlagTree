@@ -238,8 +238,8 @@ keyword-only.)
 * `shape`: legacy/compat only, meaningful only for the pointer-tensor path where no view
   carries the extents. Ignored for buffer/TensorView endpoints (the destination view
   defines the tile); passing it with two non-pointer endpoints emits a deprecation warning.
-* `params`: optional `CopyParams` dataclass (below). Every field defaults to `None`;
-  `None` means derive/omit/hardware default.
+* `params`: optional `tle.dsa.ascend.CopyParams` dataclass (below). Every field defaults
+  to `None`; `None` means derive/omit/hardware default.
 * `_semantic`: injected by the Triton builtin wrapper, as on every `tle.dsa` primitive.
 * `mask` / `other` are **deferred for v1**: they are not parameters of `tle.dsa.copy` until
   `lowerScatteredLoad` / `lowerScatteredStore` wire predication through. Existing generic
@@ -251,13 +251,20 @@ caller still passes the old `inter_no_alias=` keyword, accept it as a deprecated
 as a low-level raw helper that directly emits `tile.copy` with `shape` and
 `inter_no_alias`; it is not the route-aware entry and does not grow `CopyParams` fields.
 
-### 3.2 `CopyParams` and its enums
+### 3.2 `tle.dsa.ascend.CopyParams` and its enums
 
-All fields default to `None`. `None` means "not supplied": the frontend derives the value,
-omits the attribute, or applies the hardware default. Route-aware validation checks only
-explicitly non-`None` fields, so defaults never make a route fail applicability checks.
+The canonical public names are `tle.dsa.ascend.CopyParams` and its enums
+(`L2CachePolicy`, `ReluMode`, `FixpipeDMAMode`, `UBSplitMode`, `SubBlock`, `AtomicKind`);
+they are vendor-specific and are not re-exported from the vendor-neutral `tle.dsa`
+namespace. All fields default to `None`. `None` means "not supplied": the frontend derives
+the value, omits the attribute, or applies the hardware default. Route-aware validation
+checks only explicitly non-`None` fields, so defaults never make a route fail applicability
+checks.
 
 ```python
+from triton.experimental.tle.language.dsa import ascend
+
+# Canonical names: ascend.CopyParams, ascend.L2CachePolicy, ...
 from enum import Enum
 
 class L2CachePolicy(Enum):

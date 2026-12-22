@@ -11,8 +11,6 @@ from . import semantic as tle_semantic
 from .types import address_space, buffer
 from ...tile import tensor_view, tensor_view_type
 from . import dma as _dma
-from .dma import (L2CachePolicy, ReluMode, FixpipeDMAMode, UBSplitMode, SubBlock,
-                  AtomicKind, CopyParams)
 
 T = TypeVar("T")
 
@@ -320,7 +318,7 @@ def copy(src, dst, shape=None, inter_no_alias=None, *, params=None, _semantic=No
     """Copy data from `src` to `dst`.
 
     For local buffer / base TensorView endpoints this is a route-aware DMA copy
-    driven by ``CopyParams``. For legacy pointer/pointer-tensor calls ``shape``
+    driven by ``tle.dsa.ascend.CopyParams``. For legacy pointer/pointer-tensor calls ``shape``
     keeps the old path. ``inter_no_alias`` may also be set via
     ``tle.dsa.hint(...)``.
     """
@@ -804,13 +802,6 @@ __all__ = [
     "Workspace",
     "alloc",
     "copy",
-    "CopyParams",
-    "L2CachePolicy",
-    "ReluMode",
-    "FixpipeDMAMode",
-    "UBSplitMode",
-    "SubBlock",
-    "AtomicKind",
     "pipeline",
     "parallel",
     "to_tensor",
