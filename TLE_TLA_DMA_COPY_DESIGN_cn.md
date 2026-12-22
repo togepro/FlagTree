@@ -513,8 +513,9 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
 `mapMemSpaceToHIVM` 分别映射到 `hivm::AddressSpace::BiasBUF` / `FixBUF`。`ascend_ir.cc`
 的 Python `AddressSpace` 绑定和 `tle.dsa.ascend` 常量也要暴露它们；`tle_ir.cc` 的
 `attrToMemSpace` 不能对未知空间静默回退到 UB。v1 不承诺 GM/BT/FB 上的 `tile.alloc`：
-GM 用 base TensorView，BT/FB 暂用显式 buffer/view 参数，直到在 A5 目标（Ascend950 或
-Ascend910_95；Ascend910B/C220 是不同代际，不能验证 A5-only 路径）上验证分配 lowering。
+GM 用 base TensorView，BT/FB 暂用显式 buffer/view 参数，直到在 C310/A5 目标（Ascend950
+或 Ascend910_95）上验证分配 lowering。当前可用的验证硬件只有 C220/Ascend910B，属于不同
+代际，不能验证 A5-only 路径；在拿到 C310/A5 机器前，这些路径保持 IR/编译级测试覆盖。
 
 **校验职责划分——谁来校验什么。** `tile.copy` verifier 与 TLE 前端只检查**与目标无关**的
 契约：地址空间决定的路由合法性、属性合法性、dtype/shape/对齐关系一致性。**架构支持由
@@ -673,9 +674,10 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
    v1 保持它们不变，仅共享路由分类/分发 helper；迁移暂缓以免改变语义。
 3. **cube/950 路由的布局推导。** `l12l0-layout.mlir` 验证 A5 上逻辑 rank-2 → 物理 rank-4；
    确认 flagtree pipeline 在 CommonIR lowering 之后运行 `hivm-infer-data-layout`（950 的
-   regbase pipeline 已包含，需确认与 `tile.*` → `hivm.*` 的先后顺序）。在 Ascend950 或
-   Ascend910_95（同为 A5/c310 RegBase）上验证；Ascend910B/C220 是不同代际，不能验证
-   A5-only lowering。
+   regbase pipeline 已包含，需确认与 `tile.*` → `hivm.*` 的先后顺序）。目标验证需要
+   C310/A5 机器（Ascend950 或 Ascend910_95）。当前可用的 C220/Ascend910B 属于不同代际，
+   不能验证 A5-only lowering；在拿到 C310/A5 硬件前，使用 IR/编译级测试以及 C220 支持
+   的子集验证。
 4. **`fixpipe` verifier/推导约束**：NZ2NZ 要求 4-D 目标、block stride ≤ 65535、方形 2-D
    歧义、quant_scale 限制、直接 `NO_QUANT` pair；CommonIR 镜像廉价检查，其余由 capability
    profile 负责。
@@ -707,8 +709,8 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
 10. `tile.load`/`tile.store`：v1 不变，仅共享分发 helper。
 
 仍待验证/暂缓：`unit_flag`、L1→FB、`NO_ALLOCATE` 语义、动态 `bias_len`（需上游后端）、
-mask/other lowering、GM/BT/FB 分配、TensorView port 进度，以及 A5 硬件验证（950DT 暂无；
-若 Ascend910_95 是 A5/c310 目标可替代验证，Ascend910B/C220 不能验证 A5-only 路由）。
+mask/other lowering、GM/BT/FB 分配、TensorView port 进度，以及 C310/A5 硬件验证
+（当前只有 C220/Ascend910B，因此 A5-only 路由只做 IR/编译级及 C220 子集验证）。
 
 ---
 

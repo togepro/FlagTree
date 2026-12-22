@@ -557,9 +557,10 @@ route to be nameable; `mapMemSpaceToHIVM` maps them to `hivm::AddressSpace::Bias
 `FixBUF`. The Python `AddressSpace` binding in `ascend_ir.cc` and `tle.dsa.ascend` constants
 must expose them too, and `attrToMemSpace` in `tle_ir.cc` must not silently fall back to UB
 for unknown spaces. `tile.alloc` in GM/BT/FB is not promised in v1: use base TensorView for
-GM and typed buffer/view arguments for BT/FB until allocation lowering is verified on an
-A5 target (Ascend950 or Ascend910_95; Ascend910B/C220 is a different family and cannot
-validate A5-only paths).
+GM and typed buffer/view arguments for BT/FB until allocation lowering is verified on a
+C310/A5 target (Ascend950 or Ascend910_95). Current available validation hardware is
+C220/Ascend910B only, which is a different family and cannot validate A5-only paths; keep
+those paths covered by IR/build-level tests until a C310/A5 machine is available.
 
 **Verification split — who checks what.** The `tile.copy` verifier and the TLE frontend only
 check **target-independent** contracts: route legality from address spaces, attribute
@@ -725,8 +726,10 @@ What we deliberately do **not** copy from TLA:
 3. **Layout inference for cube/950 routes.** `l12l0-layout.mlir` verifies logical rank-2 →
    physical rank-4 on A5; ensure the flagtree pipeline runs `hivm-infer-data-layout` after
    CommonIR lowering (it runs inside the regbase pipeline on 950 already; verify ordering
-   with the `tile.*` → `hivm.*` pass). Validate on Ascend950 or Ascend910_95 (both A5/c310
-   RegBase); Ascend910B/C220 is a different family and cannot validate A5-only lowering.
+   with the `tile.*` → `hivm.*` pass). Target validation requires a C310/A5 machine
+   (Ascend950 or Ascend910_95). The currently available C220/Ascend910B machine is a
+   different family and cannot validate A5-only lowering; use IR/build-level tests and
+   C220-supported subsets until C310/A5 hardware is available.
 4. **`fixpipe` verifier/derivation constraints**: NZ2NZ 4-D destination, block stride ≤ 65535,
    square 2-D ambiguity, quant_scale restriction, and direct `NO_QUANT` pairs; mirror cheap
    checks in CommonIR and let capability profile own the rest.
@@ -761,8 +764,8 @@ Resolved in this revision:
 
 Still deferred / verification-dependent: `unit_flag`, L1→FB, `NO_ALLOCATE` semantics,
 dynamic `bias_len` (upstream backend), mask/other lowering, GM/BT/FB allocation, TensorView
-port availability, and hardware validation on A5 (950DT unavailable; Ascend910_95 can stand
-in if it is an A5/c310 target, Ascend910B/C220 cannot validate A5-only routes).
+port availability, and C310/A5 hardware validation (currently only C220/Ascend910B is
+available, so A5-only routes are validated at IR/build level and C220 subsets only).
 
 ---
 
