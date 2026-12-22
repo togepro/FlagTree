@@ -44,6 +44,7 @@
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 
 #include "ascend/include/AutoBlockify/Passes.h"
 #include "ascend/include/CommonIRToHIVM/Passes.h"
@@ -131,13 +132,25 @@ int main(int argc, char **argv) {
   // path, which registers the same extension in triton_ascend.cc load_dialects.
   mlir::func::registerInlinerExtension(registry);
 
-  // BiShengIR: hivm / hfusion / scope / hacc / annotation dialects and their
-  // bufferization and tiling external models.
-  bishengir::registerAllDialects(registry);
+  // BiShengIR: hivm / hfusion / scope / hacc / annotation dialects. The
+  // TensorView dialect is provided by FLIR (`mlir::triton::tv`), so register
+  // the published BiShengIR dialects explicitly instead of calling
+  // `bishengir::registerAllDialects`, which also registers
+  // `mlir::tv::TensorViewDialect` under the same `tv` namespace.
+  registry.insert<mlir::annotation::AnnotationDialect,
+                  mlir::hacc::HACCDialect,
+                  mlir::hfusion::HFusionDialect,
+                  mlir::hivm::HIVMDialect,
+                  mlir::hivmave::AVEDialect,
+                  mlir::mathExt::MathExtDialect,
+                  mlir::scope::ScopeDialect,
+                  mlir::symbol::SymbolDialect,
+                  bishengir::memref_ext::MemRefExtDialect>();
 
   registry.insert<mlir::triton::TritonDialect,
                   mlir::triton::ascend::TritonAscendDialect,
                   mlir::triton::tile::CommonIRDialect,
+                  mlir::triton::tv::TensorViewDialect,
                   mlir::tts::TritonStructuredDialect>();
 
   registerAscendPasses();

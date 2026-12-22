@@ -31,7 +31,7 @@ target_link_libraries(triton-opt PRIVATE
   BiShengIRScopeDialect
   BiShengIRSymbolDialect
   BiShengIRTensorDialect
-  BiShengIRTensorViewDialect
+  TensorViewIR
 )
 
 mlir_check_all_link_libraries(triton-opt)

@@ -35,7 +35,7 @@
 #include "ascend/include/TritonToGraph/ProgramMappingScalarSpecialization.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
-#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "mlir/AsmParser/AsmParser.h"
@@ -612,7 +612,7 @@ void init_ascend_ir(py::module &&m) {
     gDefaultAscendContext = &context;
     DialectRegistry registry;
     registry.insert<annotation::AnnotationDialect, mlir::hivm::HIVMDialect,
-                    scope::ScopeDialect, mlir::tv::TensorViewDialect>();
+                    scope::ScopeDialect, mlir::triton::tv::TensorViewDialect>();
     // Standalone callers also use this loader before running the Ascend
     // lowering pipeline.
     mlir::func::registerInlinerExtension(registry);

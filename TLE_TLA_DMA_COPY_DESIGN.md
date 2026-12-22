@@ -26,9 +26,9 @@ Companion to [`TLE_TLA原语兼容.md`](./TLE_TLA原语兼容.md) and
   of `quant_scale`. `dma_mode` is derived by default from destination view rank/shape
   relative to the source logical shape, with an optional explicit override for ambiguous
   square 2-D views. `transpose` applies only to L1→L0A/B.
-* GM views reuse the existing TensorView facility (`tv.tensor_view`, base/unencoded) and
-  TensorView is ported to main first; there is no new GM view type/op and no GM
-  `tile.alloc`. Local endpoints remain `!tile.buf`.
+* GM views reuse the existing TensorView facility (`tv.tensor_view`, base/unencoded) that is
+  now ported to main (`tle.make_tensor_view` / `tle.tile_load` / `tle.tile_store`); there is
+  no new GM view type/op and no GM `tile.alloc`. Local endpoints remain `!tile.buf`.
 * IR stays one `tile.copy` op; route is derived from endpoint types, and fixpipe options
   are grouped into one `#tile.fixpipe<...>` attribute instead of a dozen mutually
   exclusive optional attributes.
@@ -188,9 +188,9 @@ address space fixes L0A=zN / L0B=nZ; `is_transposed` is the only knob on L1→L0
    is the pair of buffer address spaces, not the function name.
 2. **Views carry extents and logical shape.** No `shape` argument for buffer→buffer; the
    destination view defines the tile (same rule as TLA's `copy_l1_to_l0` and `copy`).
-   `shape` is only kept for the legacy pointer-tensor form. GM views reuse TensorView: a GM
-   endpoint is a base unencoded `!tv.tensor_view` (TensorView is ported to main first);
-   local endpoints remain `!tile.buf`. No GM `tile.alloc` or second GM view type/op is
+   `shape` is only kept for the legacy pointer-tensor form. GM views reuse the TensorView
+   feature ported to main: a GM endpoint is a base unencoded `!tv.tensor_view`; local
+   endpoints remain `!tile.buf`. No GM `tile.alloc` or second GM view type/op is
    introduced.
 3. **Layout is derived, not passed.** Views are logical; `hivm-infer-data-layout` inserts the
    fractal conversion / chooses zN vs nZ from the consumer and the L1→L0 `transpose` bit.
@@ -437,7 +437,7 @@ tile.copy %src -> %dst {attrs} : type($src), type($dst)
 * Local endpoints are `!tile.buf<..., space>` for L1/UB/L0A/L0B/L0C/BT/FB.
 * A GM endpoint is a **base unencoded** `!tv.tensor_view<shape, elem, strides>` (the GM
   view facility reused from TensorView; encoded partition/strided/gather-scatter views are
-  for `tile.load`/`tile.store`, not DMA copy in v1). TensorView is ported to main first.
+  for `tile.load`/`tile.store`, not DMA copy in v1). TensorView is ported to main.
 * Legacy operands remain pointer / pointer-tensor (`!tt.ptr` or tensor of pointers) plus the
   existing `predication` mask/fill operands; GM `tile.alloc` is not used or accepted.
 * The route is `(src.space, dst.space)` with a base `tv.tensor_view` counted as GM. If both
@@ -582,9 +582,9 @@ early gate where the compile options are visible at trace time (as the SIMD scop
 ### 4.4 Relationship to `tile.load` / `tile.store` and TensorView
 
 TensorView is the shared GM view layer: `tile.load` / `tile.store` remain the
-tensor-producing GM↔local API (used by `tle.dsa.tile_load` / `tile_store` with base/encoded
-`tensor_view` and indices), while DMA `tile.copy` consumes the unencoded base view. Port
-TensorView to main first; do not introduce a parallel GM view type.
+tensor-producing GM↔local API (used by `tle.tile_load` / `tile.store` with base/encoded
+`tensor_view` and indices), while DMA `tile.copy` consumes the unencoded base view. The
+TensorView feature is ported to main; do not introduce a parallel GM view type.
 
 In v1, keep `tile.load` / `tile.store` lowering unchanged and share only a
 route-classification/dispatch helper with `TileCopyToHIVM`; do not rewrite them into
@@ -709,7 +709,7 @@ What we deliberately do **not** copy from TLA:
 
 | M | content | exit |
 |---|---|---|
-| **M0** | Port/reuse TensorView base GM views to main; define base unencoded `tv.tensor_view` as GM DMA endpoint; no new GM view op | base GM view lowering / legalization tests |
+| **M0 (done)** | Port/reuse TensorView base GM views to main; define base unencoded `tv.tensor_view` as GM DMA endpoint; no new GM view op | base GM view lowering / legalization tests |
 | **M1** | CommonIR: add `BT`/`FB` to `MemorySpace`, fixpipe attrs, `tile.copy` operand/parser schema and verifier (with strict Ascend gating); frontend `CopyParams` all-`None` fields + enums + route derivation/validation for routes 1, 2, 5, 6, 9; lowering switch/builders | GM↔UB, UB↔L1, L1→UB, L1→L0A/B tests; legacy pointer tests unchanged; `l12l0` transpose test |
 | **M2** | routes 3, 4, 7, 10–12 (`nd2nz`, `load_scale`, static `l12bt`, fixpipe with derived/explicit `dma_mode` and `pre_quant` incl. direct `NO_QUANT` pairs) | per-route unit tests; fixpipe L0C→GM NZ2ND + f32→bf16; static bias_len ranges; `NO_ALLOCATE` only nd2nz |
 | **M3** | tuning/fusion knobs (`cache_policy`, `relu`, `quant_scale`, `split_channels`, `pad_c0`, `ub_split`, `ub_sub_block`), route-aware diagnostics; full route matrix; keep `tile.load/store` unchanged and share route-classification helper | full route matrix covered; capability/IR tests pass on A5 target if available |
@@ -717,9 +717,9 @@ What we deliberately do **not** copy from TLA:
 
 ### 7.2 Risks
 
-1. **TensorView port dependency.** GM DMA endpoints reuse the TensorView dialect; TensorView
-   is not on main yet. Port it first; do not add a parallel GM view. GM routes stay blocked
-   until the base view and its pointer legalization are available.
+1. **TensorView port dependency (resolved on main).** GM DMA endpoints reuse the ported
+   TensorView dialect/frontend/lowering (`commonir-tv-ptr-legalize`). Do not add a parallel
+   GM view.
 2. **`tile.load`/`tile.store` duplication.** They currently lower straight to
    `hivm.load/store` and ignore the route table. v1 keeps them unchanged and shares only a
    route-classification/dispatch helper; migration is deferred so semantics do not change.
@@ -746,7 +746,7 @@ What we deliberately do **not** copy from TLA:
 ### 7.3 Open questions and resolved decisions
 
 Resolved in this revision:
-1. GM operand representation: reuse TensorView base `tv.tensor_view` (port to main first);
+1. GM operand representation: reuse TensorView base `tv.tensor_view` (ported to main);
    no GM buffer allocation/new view op; legacy pointer paths remain.
 2. `CopyParams` fields: all default `None`; validation checks only explicitly set fields.
 3. `tle.dsa.copy` `shape`: optional third positional arg kept for legacy; ignored with
@@ -839,4 +839,4 @@ GM endpoints are base unencoded `!tv.tensor_view`; local endpoints are `!tile.bu
 | TLE frontend builder binding | `flagtree/third_party/ascend/tle_dsa/tle_ir.cc:525` (also `attrToMemSpace`) |
 | Python address-space binding | `flagtree/third_party/ascend/ascend_ir.cc` (AddressSpace enum) |
 | memory-space mapping | `CommonIRToHIVM.cpp:100` (`mapMemSpaceToHIVM`) |
-| TensorView port prerequisite | `triton-ascend`/TLE 3.5 TensorView feature; not yet on main |
+| TensorView port | `python/triton/experimental/tle/language/{tile.py,dsa/ascend/{compat,semantic}.py}`, `third_party/ascend/lib/CommonIRToHIVM/TensorView*.cpp`, ported to main |

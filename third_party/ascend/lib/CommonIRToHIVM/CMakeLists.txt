@@ -1,5 +1,8 @@
 add_triton_library(CommonIRToHIVM
   CommonIRToHIVM.cpp
+  TensorViewAccessAnalysis.cpp
+  TensorViewStrategy.cpp
+  TensorViewLowering.cpp
   SimdScope.cpp
   TileSimdUtils.cpp
   TileSimdDist.cpp
@@ -13,7 +16,7 @@ add_triton_library(CommonIRToHIVM
   LINK_LIBS
   CommonIRIR
   BiShengIRHIVMDialect
-  BiShengIRTensorViewDialect
+  TensorViewIR
   MLIRAVEDialect
   BiShengIRScopeDialect
   MLIRIR
@@ -25,4 +28,6 @@ add_triton_library(CommonIRToHIVM
   MLIRTensorDialect
   MLIRBufferizationDialect
   MLIRArithDialect
+  MLIRLinalgDialect
+  MLIRSCFDialect
 )

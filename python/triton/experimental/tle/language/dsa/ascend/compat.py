@@ -9,6 +9,7 @@ from functools import wraps
 
 from . import semantic as tle_semantic
 from .types import address_space, buffer
+from ...tile import tensor_view, tensor_view_type
 from . import dma as _dma
 from .dma import (L2CachePolicy, ReluMode, FixpipeDMAMode, UBSplitMode, SubBlock,
                   AtomicKind, CopyParams)
@@ -749,13 +750,51 @@ setattr(workspace, TRITON_BUILTIN, True)
 setattr(workspace, TLE_BUILTIN, True)
 
 
-@tl.builtin
+@builtin
+def make_tensor_view(base, shape, strides, _semantic=None):
+    """Create a base (unencoded) TensorView over a scalar base pointer."""
+    return tle_semantic.make_tensor_view(base, shape, strides, _semantic.builder)
+
+
+@builtin
+def make_partition_view(base, shape, strides, tile, padding_value="zero", _semantic=None):
+    """Create a tiled partition view over a scalar base pointer.
+
+    ``padding_value`` must be one of ``"zero"``, ``"nan"``, ``"inf"``, or ``"-inf"``.
+    """
+    return tle_semantic.make_partition_view(base, shape, strides, tile, padding_value, _semantic.builder)
+
+
+@builtin
+def make_strided_view(base, shape, strides, tile, traversal_strides, padding_value="zero", _semantic=None):
+    """Create a tiled pointer view whose origins advance by ``traversal_strides``.
+
+    ``padding_value`` must be one of ``"zero"``, ``"nan"``, ``"inf"``, or ``"-inf"``.
+    """
+    return tle_semantic.make_strided_view(base, shape, strides, tile, traversal_strides, padding_value,
+                                          _semantic.builder)
+
+
+@builtin
+def make_gather_scatter_view(base, shape, strides, tile, sparse_dim, padding_value="zero", bounds_check=False,
+                             _semantic=None):
+    """Create a pointer view with tensor-valued indices in selected dimensions.
+
+    ``padding_value`` must be one of ``"zero"``, ``"nan"``, ``"inf"``, or ``"-inf"``.
+    ``bounds_check`` is a compile-time boolean; see the TensorView lowering
+    documentation for its padding/skip semantics.
+    """
+    return tle_semantic.make_gather_scatter_view(base, shape, strides, tile, sparse_dim, padding_value, bounds_check,
+                                                 _semantic.builder)
+
+
+@builtin
 def tile_load(src, index=None, dst_space=None, _semantic=None, _generator=None) -> tensor:
     """Load a tile from an encoded tensor_view via tile.load."""
     return tle_semantic.tile_load(src, index, dst_space, _semantic.builder)
 
 
-@tl.builtin
+@builtin
 def tile_store(src, value=None, index=None, dst=None, src_space=None, _semantic=None, _generator=None):
     """Store a tile into an encoded tensor_view via tile.store."""
     tle_semantic.tile_store(src, dst, value, index, _semantic.builder, src_space)
@@ -797,6 +836,12 @@ __all__ = [
     "tile_gm_offset",
     "tile_cube_launch",
     "tile_cube_wait",
+    "tensor_view",
+    "tensor_view_type",
+    "make_tensor_view",
+    "make_partition_view",
+    "make_strided_view",
+    "make_gather_scatter_view",
     "tile_load",
     "tile_store",
     "tensor_to_tile",

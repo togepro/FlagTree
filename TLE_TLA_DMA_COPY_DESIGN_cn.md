@@ -23,9 +23,9 @@
 * `pre_quant` **不作为用户参数**，由 dtype 对和是否提供 `quant_scale` 推导。
   `dma_mode` 默认由目标视图 rank 和相对源逻辑形状的 shape 推导，方形 2-D 视图等
   有歧义时允许显式覆盖；`transpose` 仅用于 L1→L0A/B。
-* GM 视图复用已有的 TensorView（`tv.tensor_view`，base/unencoded），
-  TensorView 应先 port 到 main；不引入新的 GM view 类型/op，也不在 GM 上
-  `tile.alloc`。本地端仍是 `!tile.buf`。
+* GM 视图复用已 port 到 main 的 TensorView（`tv.tensor_view`，base/unencoded；
+  前端 `tle.make_tensor_view` / `tle.tile_load` / `tle.tile_store`）；不引入新的 GM
+  view 类型/op，也不在 GM 上 `tile.alloc`。本地端仍是 `!tile.buf`。
 * IR 侧保持一个 `tile.copy` op；路由从端点类型推导；fixpipe 参数收敛成一个
   `#tile.fixpipe<...>` 属性，避免给 `tile.copy` 挂十几个互斥的可选属性。
 * lowering 是一张 `route → hivm op` 的 switch：`hivm.load/store/nd2nz/load_scale/copy/
@@ -170,8 +170,8 @@ dialect 里。`set_atomic` / `set_ctrl` 是独立的全局 `hivm.hir` 状态 op�
    空间决定，而不是由函数名决定。
 2. **视图携带 extent 和逻辑形状。** buffer→buffer 不再需要 `shape` 参数，目标视图定义 tile
    （与 TLA 的 `copy_l1_to_l0` 和 `copy` 规则一致）。`shape` 只保留给旧的 pointer-tensor
-   形式。GM 视图复用 TensorView：GM 端是 base unencoded `!tv.tensor_view`（TensorView 先
-   port 到 main）；本地端保持 `!tile.buf`，不引入 GM `tile.alloc` 或第二个 GM view 类型/op。
+   形式。GM 视图复用已 port 到 main 的 TensorView：GM 端是 base unencoded
+   `!tv.tensor_view`；本地端保持 `!tile.buf`，不引入 GM `tile.alloc` 或第二个 GM view 类型/op。
 3. **布局推导，不手工传递。** 视图是逻辑的；`hivm-infer-data-layout` 根据消费者和
    L1→L0 `transpose` 位插入 fractal 转换 / 选择 zN 还是 nZ。fixpipe 的 `dma_mode` 由
    目标视图 rank 和相对源逻辑形状的 shape 推导，方形 2-D 等歧义视图可显式覆盖
@@ -401,7 +401,7 @@ tile.copy %src -> %dst {attrs} : type($src), type($dst)
 * 本地端是 L1/UB/L0A/L0B/L0C/BT/FB 的 `!tile.buf<..., space>`。
 * GM 端是 **base unencoded** `!tv.tensor_view<shape, elem, strides>`（复用 TensorView
   的 GM 视图设施；encoded partition/strided/gather-scatter 视图留给 `tile.load`/
-  `tile.store`，不在 DMA copy v1 使用）。TensorView 先 port 到 main。
+  `tile.store`，不在 DMA copy v1 使用）。TensorView 已 port 到 main。
 * 旧操作数保持 pointer / pointer-tensor（`!tt.ptr` 或 pointer tensor）以及已有的
   `predication` mask/fill 操作数；不使用也不接受 GM `tile.alloc`。
 * 路由是 `(src.space, dst.space)`，base `tv.tensor_view` 计为 GM。两侧都是本地 buffer
@@ -535,8 +535,8 @@ GM 用 base TensorView，BT/FB 暂用显式 buffer/view 参数，直到在 C310/
 ### 4.4 与 `tile.load` / `tile.store` 及 TensorView 的关系
 
 TensorView 是共享的 GM 视图层：`tile.load` / `tile.store` 保留为返回 tensor 的
-GM↔local API（供 `tle.dsa.tile_load` / `tile_store` 使用 base/encoded `tensor_view` 和
-indices），DMA `tile.copy` 只消费 unencoded base 视图。先把 TensorView port 到 main；
+GM↔local API（供 `tle.tile_load` / `tile_store` 使用 base/encoded `tensor_view` 和
+indices），DMA `tile.copy` 只消费 unencoded base 视图。TensorView 特性已 port 到 main；
 不要引入并行的 GM view 类型。
 
 v1 保持 `tile.load` / `tile.store` lowering 不变，仅与 `TileCopyToHIVM` 共享一个路由分类/
@@ -660,7 +660,7 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
 
 | M | 内容 | 验收 |
 |---|---|---|
-| **M0** | 把 TensorView base GM 视图 port/复用到 main；确定 base unencoded `tv.tensor_view` 作为 GM DMA 端点；不引入新的 GM view op | base GM view lowering/合法化测试 |
+| **M0（完成）** | 把 TensorView base GM 视图 port/复用到 main；确定 base unencoded `tv.tensor_view` 作为 GM DMA 端点；不引入新的 GM view op | base GM view lowering/合法化测试 |
 | **M1** | CommonIR：给 `MemorySpace` 加 `BT`/`FB`、fixpipe 属性、`tile.copy` 操作数/parser schema 和 verifier（严格 Ascend gating）；前端 `CopyParams` 全 `None` 字段 + 枚举 + 路由 1、2、5、6、9 的推导/校验；带 builder 的 lowering switch | GM↔UB、UB↔L1、L1→UB、L1→L0A/B 测试；旧 pointer 测试不变；`l12l0` transpose 测试 |
 | **M2** | 路由 3、4、7、10–12（`nd2nz`、`load_scale`、静态 `l12bt`、带推导/显式 `dma_mode` 和 `pre_quant`（含直接 `NO_QUANT` pair）的 fixpipe） | 每条路由单元测试；`fixpipe` L0C→GM NZ2ND + f32→bf16；静态 bias_len 范围；`NO_ALLOCATE` 仅 nd2nz |
 | **M3** | 调优/融合旋钮（`cache_policy`、`relu`、`quant_scale`、`split_channels`、`pad_c0`、`ub_split`、`ub_sub_block`）、路由感知诊断、完整路由矩阵；保持 `tile.load/store` 不变并共享路由分类 helper | 覆盖完整路由矩阵；A5 目标可用时 capability/IR 测试通过 |
@@ -668,8 +668,8 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
 
 ### 7.2 风险
 
-1. **TensorView port 依赖。** GM DMA 端点复用 TensorView dialect，TensorView 尚未在主分支。
-   先 port 它，不新增并行 GM view；GM 路由需等待 base 视图及其指针合法化可用。
+1. **TensorView port 依赖（已在 main 解决）。** GM DMA 端点复用已 port 的 TensorView
+   dialect/前端/lowering（`commonir-tv-ptr-legalize`）；不要新增并行 GM view。
 2. **`tile.load`/`tile.store` 重复。** 它们目前直接 lower 到 `hivm.load/store`，绕过路由表。
    v1 保持它们不变，仅共享路由分类/分发 helper；迁移暂缓以免改变语义。
 3. **cube/950 路由的布局推导。** `l12l0-layout.mlir` 验证 A5 上逻辑 rank-2 → 物理 rank-4；
@@ -692,7 +692,7 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
 ### 7.3 待定问题与本版决策
 
 本版已确定：
-1. GM 操作数表示：复用 TensorView base `tv.tensor_view`（先 port 到 main）；不分配 GM
+1. GM 操作数表示：复用 TensorView base `tv.tensor_view`（已 port 到 main）；不分配 GM
    buffer/不新增 view op；保留旧 pointer 路径。
 2. `CopyParams` 字段全部默认 `None`；校验只看显式设置字段。
 3. `tle.dsa.copy` 的 `shape`：保留第三位置可选参数以兼容旧 pointer 调用；对
@@ -783,4 +783,4 @@ GM 端点是 base unencoded `!tv.tensor_view`；本地端点是 `!tile.buf`。
 | TLE 前端 builder 绑定 | `flagtree/third_party/ascend/tle_dsa/tle_ir.cc:525`（含 `attrToMemSpace`） |
 | Python 地址空间绑定 | `flagtree/third_party/ascend/ascend_ir.cc`（AddressSpace enum） |
 | 地址空间映射 | `CommonIRToHIVM.cpp:100`（`mapMemSpaceToHIVM`） |
-| TensorView port 前置依赖 | `triton-ascend`/TLE 3.5 TensorView 特性；尚未 port 到 main |
+| TensorView port | `python/triton/experimental/tle/language/{tile.py,dsa/ascend/{compat,semantic}.py}`、`third_party/ascend/lib/CommonIRToHIVM/TensorView*.cpp`，已 port 到 main |
