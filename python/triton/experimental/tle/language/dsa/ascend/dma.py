@@ -479,18 +479,23 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
                     f"destination element types, got {src_dt}->{dst_dt}")
             if src_shape is not None:
                 if (len(src_shape) != 2 or
-                        any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
-                            for d in src_shape) or src_shape[-1] % 2 != 0):
+                        any(d is not None and
+                            (not isinstance(d, int) or isinstance(d, bool) or d <= 0)
+                            for d in src_shape) or
+                        (src_shape[-1] is not None and src_shape[-1] % 2 != 0)):
                     raise ValueError(
-                        "mx_scale requires a static positive rank-2 source shape "
-                        f"with an even last dimension, got {src_shape}")
+                        "mx_scale requires a rank-2 source shape with positive "
+                        f"known dimensions and an even last dimension, got {src_shape}")
             if dst_shape is not None:
                 if (len(dst_shape) != 4 or
-                        any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
-                            for d in dst_shape) or dst_shape[2] != 16 or dst_shape[3] != 2):
+                        any(d is not None and
+                            (not isinstance(d, int) or isinstance(d, bool) or d <= 0)
+                            for d in dst_shape) or
+                        (dst_shape[2] is not None and dst_shape[2] != 16) or
+                        (dst_shape[3] is not None and dst_shape[3] != 2)):
                     raise ValueError(
-                        "mx_scale requires a static positive rank-4 fractal L1 "
-                        f"destination ending in 16x2, got {dst_shape}")
+                        "mx_scale requires a rank-4 fractal L1 destination "
+                        f"ending in 16x2, got {dst_shape}")
         else:
             if not (src_dt in ("f16", "bf16", "f32") or src_dt.startswith("fp8")):
                 raise ValueError(
@@ -498,22 +503,26 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
                     f"got {src_dt}")
             if src_shape is not None and (
                     len(src_shape) != 2 or
-                    any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                    any(d is not None and
+                        (not isinstance(d, int) or isinstance(d, bool) or d <= 0)
                         for d in src_shape)):
                 raise ValueError(
-                    f"GM->L1 nd2nz requires a static positive rank-2 GM source shape, got {src_shape}")
+                    "GM->L1 nd2nz requires a rank-2 GM source shape with "
+                    f"positive known dimensions, got {src_shape}")
             if dst_shape is not None:
                 if len(dst_shape) == 2:
-                    if src_shape is not None and dst_shape != src_shape:
+                    if src_shape is not None and not shape_compatible(src_shape, dst_shape):
                         raise ValueError(
-                            f"GM->L1 nd2nz destination shape {dst_shape} must match "
-                            f"the logical source shape {src_shape}")
+                            f"GM->L1 nd2nz destination shape {dst_shape} is "
+                            f"incompatible with the logical source shape {src_shape}")
                 elif len(dst_shape) == 4:
                     expected_c0 = _nd2nz_c0(src_dt)
                     if (expected_c0 is None or
-                            any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
-                                for d in dst_shape) or dst_shape[2] != 16 or
-                            dst_shape[3] != expected_c0):
+                            any(d is not None and
+                                (not isinstance(d, int) or isinstance(d, bool) or d <= 0)
+                                for d in dst_shape) or
+                            (dst_shape[2] is not None and dst_shape[2] != 16) or
+                            (dst_shape[3] is not None and dst_shape[3] != expected_c0)):
                         raise ValueError(
                             "GM->L1 nd2nz rank-4 fractal destination must have "
                             f"positive dims ending in 16x{expected_c0}, got {dst_shape}")

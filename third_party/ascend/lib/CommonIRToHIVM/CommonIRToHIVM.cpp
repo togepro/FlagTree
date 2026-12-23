@@ -1070,6 +1070,9 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
     // lowering can keep). Defer this pattern until the source is a memref.
     if (op.getOperand(0).getDefiningOp<tile::SubViewOp>())
       return failure();
+    if (auto bufTy = dyn_cast<tile::BufType>(op.getOperand(0).getType());
+        bufTy && !isSupportedHIVMBufferSpace(bufTy.getMemorySpace()))
+      return failure();
     // 1. Convert the source buffer and deduce the result type
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());
@@ -1623,6 +1626,31 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
                 "NZ2NZ UB destination block stride exceeds 65535 elements");
         }
       }
+      if (fixpipeDmaMode.getValue() != hivm::FixpipeDMAMode::NZ2NZ) {
+        SmallVector<int64_t> logical;
+        if (srcShape->size() == 2) {
+          logical.assign(srcShape->begin(), srcShape->end());
+        } else {
+          auto m = checkedMulInt64((*srcShape)[1], (*srcShape)[2]);
+          auto n = checkedMulInt64((*srcShape)[0], (*srcShape)[3]);
+          if (!m || !n)
+            return op.emitOpError(
+                "L0C fixpipe source logical shape overflows int64_t");
+          logical = {*m, *n};
+        }
+        auto dstShape = getEndpointShape(dst);
+        if (dstShape && dstShape->size() == 2 &&
+            hasStaticPositiveShape(dstShape)) {
+          SmallVector<int64_t> expected =
+              fixpipeDmaMode.getValue() == hivm::FixpipeDMAMode::NZ2ND
+                  ? logical
+                  : SmallVector<int64_t>{logical[1], logical[0]};
+          if (*dstShape != expected)
+            return op.emitOpError(
+                "fixpipe dma_mode destination shape does not match its rank-2 "
+                "layout");
+        }
+      }
     }
 
     Value srcMem = materializeDmaEndpoint(src, rewriter);
@@ -1791,6 +1819,9 @@ struct TileStoreTensorToHIVM : OpRewritePattern<tile::StoreTensorOp> {
 
   LogicalResult matchAndRewrite(tile::StoreTensorOp op,
                                 PatternRewriter &rewriter) const final {
+    if (auto bufTy = dyn_cast<tile::BufType>(op.getOperand(1).getType());
+        bufTy && !isSupportedHIVMBufferSpace(bufTy.getMemorySpace()))
+      return failure();
     Value dstMem = getAsMemRef(op.getOperand(1), rewriter);
     Value srcMem = op.getOperand(0);
     if (!isa<MemRefType>(srcMem.getType())) {
@@ -2384,6 +2415,22 @@ void CommonIRToHIVMPass::runOnOperation() {
       if (!isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
         alloc.emitOpError("failed to lower tile.alloc with non-on-chip memory "
                           "space");
+        residualViewAccess = true;
+      }
+    } else if (auto subview = dyn_cast<tile::SubViewOp>(op)) {
+      if (auto bufTy =
+              dyn_cast<tile::BufType>(subview.getOperand(0).getType());
+          bufTy && !isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
+        subview.emitOpError("failed to lower tile.subview with non-on-chip "
+                            "memory space");
+        residualViewAccess = true;
+      }
+    } else if (auto storeTensor = dyn_cast<tile::StoreTensorOp>(op)) {
+      if (auto bufTy =
+              dyn_cast<tile::BufType>(storeTensor.getOperand(1).getType());
+          bufTy && !isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
+        storeTensor.emitOpError("failed to lower tile.store_tensor with "
+                                "non-on-chip memory space");
         residualViewAccess = true;
       }
     }

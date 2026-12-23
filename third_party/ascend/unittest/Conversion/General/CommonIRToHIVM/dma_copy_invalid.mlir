@@ -442,3 +442,13 @@ func.func @i32_ui8_no_quant(%a: !tile.buf<[2, 1, 16, 16], i32, l0c>, %b: !tile.b
   tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd, pre_quant = no_quant>} : !tile.buf<[2, 1, 16, 16], i32, l0c>, !tile.buf<[16, 32], ui8, ub>
   return
 }
+
+
+// -----
+
+func.func @l0c_fixpipe_explicit_overflow(%a: !tile.buf<[1152921504606846976, 16, 16, 16], f32, l0c>, %b: !tile.buf<[256, 32], f16, ub>) {
+  // expected-error@+1 {{cannot validate fixpipe dma_mode because the L0C source logical shape is unavailable or overflows int64_t}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd>}
+    : !tile.buf<[1152921504606846976, 16, 16, 16], f32, l0c>, !tile.buf<[256, 32], f16, ub>
+  return
+}

@@ -8,6 +8,7 @@ import pytest
 import triton
 import triton.language as tl
 import triton.experimental.tle as tle
+from triton.experimental.tle.language.dsa.ascend import CopyParams
 from triton.compiler.compiler import ASTSource
 from triton.compiler.code_generator import ast_to_ttir
 from triton._C.libtriton import ir
@@ -484,3 +485,24 @@ def test_dynamic_shape_preserves_static_dimensions():
     ub = buffer(None, buffer_type(tl.float32, [64, 16], space=None))
     with pytest.raises(ValueError, match="requires matching source and destination shapes"):
         normalize_copy_params(view, ub, None)
+
+
+@triton.jit
+def k_dynamic_gm_l1_nd2nz(src, rows):
+    view = tle.make_tensor_view(src, shape=[rows, 32], strides=[32, 1])
+    l1 = tle.dsa.alloc((16, 32), tl.float16, tle.dsa.ascend.L1)
+    tle.dsa.copy(view, l1)
+
+
+@triton.jit
+def k_dynamic_gm_l1_mx(src, rows):
+    view = tle.make_tensor_view(src, shape=[rows, 8], strides=[8, 1])
+    l1 = tle.dsa.alloc((2, 2, 16, 2), tl.int8, tle.dsa.ascend.L1)
+    tle.dsa.copy(view, l1, params=CopyParams(mx_scale=True))
+
+
+def test_dynamic_gm_l1_shapes():
+    mlir = lower_to_hivm(k_dynamic_gm_l1_nd2nz, {"src": "*fp16", "rows": "i32"})
+    assert "hivm.hir.nd2nz" in mlir
+    ttir = str(compile_to_ttir(k_dynamic_gm_l1_mx, {"src": "*i8", "rows": "i32"}))
+    assert "tile.copy" in ttir and "mx_scale" in ttir
