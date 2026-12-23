@@ -127,7 +127,7 @@ dialect 里。`set_atomic` / `set_ctrl` 是独立的全局 `hivm.hir` 状态 op�
   （不是互斥）：`FixpipeOp` 同时接受 `pre_quant`、`quant_scale`、`pre_relu`，每条 capability
   行也独立允许 `NO_RELU`/`NORMAL_RELU` 与任意 `pre_quant` 组合。
 * `pre_quant` 只是 pre-quant 阶段模式，不代表源/目标 dtype 必须相同。直接转换 pair
-  （`f32→i8/u8`、`i32→u8/f16`、同 dtype）使用 `NO_QUANT`；实际转换由目标 dtype 和
+  （`f32→i8/u8`、`i32→f16`、同 dtype）使用 `NO_QUANT`；实际转换由目标 dtype 和
   对应的库 helper/重载完成。带 `quant_scale` 时 TLE v1 只推导 `QF*` 模式
   （f32→f16/bf16/f32）；其它 scale 组合在 v1 拒绝（库/capability 语义未验证）。
 * `pre_relu`：C310（950）profile 只有 `NO_RELU`/`NORMAL_RELU` 的原生行；`LEAKY_RELU`/
@@ -344,7 +344,7 @@ GM→UB 上设置 `split_channels`）。额外规则：
 | route / engine / pipe | `(src.space, dst.space)`，GM `tv.tensor_view` 计为 GM；pipe 由 HIVM op 固定（§1.1） |
 | tile extent | 本地 buffer shape 与 GM `tv.tensor_view` shape 按逻辑一致比较 |
 | `dma_mode`（fixpipe） | 显式 `params.dma_mode` 优先；否则目标 rank 4 fractal → `NZ2NZ`；目标 rank 2 且 shape 为 `src.logical[M,N]` → `NZ2ND`；目标 rank 2 且 shape 为 `[N,M]` 且非方阵 → `NZ2DN`；方阵/有歧义/无法取得源逻辑 shape → 报错（要求显式覆盖） |
-| `pre_quant`（fixpipe） | dtype 对 + 是否提供 `quant_scale`。无 scale：f32→f16 `F322F16`、f32→bf16 `F322BF16`、i32→i8 `S322I8`；直接转换 pair 用 `NO_QUANT` 并镜像 HIVM 契约（f32→f32、i32→i32/i16/f16/u8、f32→i8/u8）；其它 pair 由前端和 verifier 拒绝。带 `quant_scale`：f32→f16 `QF322F16_PRE`、f32→bf16 `QF322BF16_PRE`、f32→f32 `QF322F32_PRE`；其它 pair 报错且 `QF*` 必须带 scale 操作数（v1 限制）。C310 profile 中 `QF322BF16_PRE` 仅 GM |
+| `pre_quant`（fixpipe） | dtype 对 + 是否提供 `quant_scale`。无 scale：f32→f16 `F322F16`、f32→bf16 `F322BF16`、i32→i8 `S322I8`；直接转换 pair 用 `NO_QUANT` 并镜像 HIVM 契约（f32→f32、i32→i32/i16/f16、f32→i8/u8）；其它 pair 由前端和 verifier 拒绝。带 `quant_scale`：f32→f16 `QF322F16_PRE`、f32→bf16 `QF322BF16_PRE`、f32→f32 `QF322F32_PRE`；其它 pair 报错且 `QF*` 必须带 scale 操作数（v1 限制）。C310 profile 中 `QF322BF16_PRE` 仅 GM |
 | `bias_len`（l12bt） | `params.bias_len` 为 `None` 时取静态 `src.shape[-1]`；v1 必须编译期静态（runtime 拒绝） |
 | `is_transposed`（l12l0） | 仅 `params.transpose`（默认 false）；不做自动 mirrored-shape 推导 |
 | `is_transposed`（load_scale） | 恒为 false（唯一支持值） |
@@ -495,6 +495,7 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
 * `src.dtype == dst.dtype`，除非 fixpipe 目标转换路由且 dtype 对匹配推导/选定的
   `pre_quant`（或同 dtype + `NO_QUANT`）；
 * DMA 路由要求 `src.space != dst.space`（同空间 copy 是 UB→UB 的 `hivm.copy` 或被拒绝）；
+* TensorView 端点不能与旧 pointer/pointer-tensor 端点混用；
 * `quant_scale` 仅用于 L0C fixpipe 路由，且 v1 只支持 QF* 推导；
 * `bias_len` 为静态属性且编译期 `1..1024`；显式 `dma_mode` 与目标 rank/shape 一致；
   `NO_ALLOCATE` 仅 GM→L1 nd2nz；`mx_scale` 与 `cache_policy` 互斥；
@@ -503,7 +504,8 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
   旧校验路径）。
 
 与路由相关（对应 TLA 前端检查；见附录 B）：
-* GM→UB / UB→GM：逻辑 shape 一致；最后一维连续；UB 侧 32 字节 burst 对齐。
+* GM→UB / UB→GM：逻辑 shape 一致；所有 rank（含 rank-1）的最后一维 stride 必须为 1；
+  UB 侧 32 字节 burst 对齐；`tv.make_tensor_view` 携带的静态 stride 常量会在 verifier 和前端校验。
 * GM→L1 `nd2nz`：`dst.space == L1`；GM base view 为 rank 2 且最后一维连续；dst 可以是
   逻辑 rank 2（布局 pass 物化 fractal）或物理 rank 4 `[*,*,16,C0]`，其中 f32 的 `C0 = 8`、
   f16/bf16 的 `C0 = 16`、fp8 的 `C0 = 32`；dtype ∈ {f16, bf16, f32}（+ 实验性 fp8）；
@@ -775,7 +777,7 @@ GM 端点是 base unencoded `!tv.tensor_view`；本地端点是 `!tile.buf`。
   C0 = 16（f16/bf16）/ 8（f32）；K 与 M/N 为 16 的倍数；不做舍入或补零。
 * **L0C→GM/UB/L1**：L0C 源为 f32/i32；`dma_mode` 由目标 rank/shape 推导（rank-4 fractal
   → NZ2NZ；匹配 2-D shape → NZ2ND；非方阵转置 2-D → NZ2DN；方形歧义需显式覆盖）；
-  `pre_quant` 推导，包含直接 `NO_QUANT` pair（f32→i8/u8、i32→u8/f16、同 dtype）；
+  `pre_quant` 推导，包含直接 `NO_QUANT` pair（f32→i8/u8、i32→f16、同 dtype）；
   `quant_scale` 仅 v1 QF* 推导；`relu` 暴露全部模式并由 capability 过滤；L0C→UB NZ2NZ
   要求 4-D blocked 目标且 block stride ≤ 65535；`split_channels`/`pad_c0` 仅 L0C→L1；
   `ub_split`/`ub_sub_block` 仅 L0C→UB；dual split 时省略 `sub_block_idx`。

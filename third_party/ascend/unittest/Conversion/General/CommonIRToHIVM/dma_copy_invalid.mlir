@@ -281,3 +281,75 @@ func.func @zero_tensor_view_size(%src: !tt.ptr<f32>) {
   %base = tv.make_tensor_view %src, sizes = [%c0], strides = [%c1] : !tt.ptr<f32> -> !tv.tensor_view<?xf32, strides=[?]>
   tt.return
 }
+
+
+// -----
+
+func.func @mixed_pointer_to_view(%p: !tt.ptr<f32>, %v: !tv.tensor_view<64xf32, strides=[1]>) {
+  // expected-error@+1 {{tile.copy cannot mix a tensor_view endpoint with a legacy pointer/pointer-tensor endpoint}}
+  tile.copy %p -> %v : !tt.ptr<f32>, !tv.tensor_view<64xf32, strides=[1]>
+  return
+}
+
+// -----
+
+func.func @mixed_view_to_pointer(%v: !tv.tensor_view<64xf32, strides=[1]>, %p: !tt.ptr<f32>) {
+  // expected-error@+1 {{tile.copy cannot mix a tensor_view endpoint with a legacy pointer/pointer-tensor endpoint}}
+  tile.copy %v -> %p : !tv.tensor_view<64xf32, strides=[1]>, !tt.ptr<f32>
+  return
+}
+
+// -----
+
+func.func @l1_l0_not_multiple_16(%a: !tile.buf<[16, 8], f16, l1>, %b: !tile.buf<[16, 8], f16, l0a>) {
+  // expected-error@+1 {{L1->L0A/B K and M/N must be multiples of 16}}
+  tile.copy %a -> %b : !tile.buf<[16, 8], f16, l1>, !tile.buf<[16, 8], f16, l0a>
+  return
+}
+
+// -----
+
+func.func @l1_l0_bad_inner_c0(%a: !tile.buf<[4, 4, 16, 4], f16, l1>, %b: !tile.buf<[4, 4, 16, 4], f16, l0a>) {
+  // expected-error@+1 {{L1->L0A/B requires static positive rank-2 or rank-4 source and destination shapes with (16, C0) inner dimensions for rank-4 views}}
+  tile.copy %a -> %b : !tile.buf<[4, 4, 16, 4], f16, l1>, !tile.buf<[4, 4, 16, 4], f16, l0a>
+  return
+}
+
+// -----
+
+func.func @l0c_ub_nz2nz_bad_block_stride(%a: !tile.buf<[1, 1, 16, 16], f32, l0c>, %b: !tile.buf<[1, 300, 16, 16], f16, ub>) {
+  // expected-error@+1 {{NZ2NZ UB destination block stride exceeds 65535 elements}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nz, pre_quant = f322f16>}
+    : !tile.buf<[1, 1, 16, 16], f32, l0c>, !tile.buf<[1, 300, 16, 16], f16, ub>
+  return
+}
+
+// -----
+
+func.func @gm_ub_column_major(%v: !tv.tensor_view<16x32xf32, strides=[1, 16]>, %b: !tile.buf<[16, 32], f32, ub>) {
+  // expected-error@+1 {{GM->UB requires a contiguous last dimension (stride 1) on the GM tensor_view, got stride 16}}
+  tile.copy %v -> %b : !tv.tensor_view<16x32xf32, strides=[1, 16]>, !tile.buf<[16, 32], f32, ub>
+  return
+}
+
+// -----
+
+func.func @gm_l1_column_major(%v: !tv.tensor_view<16x32xf16, strides=[1, 16]>, %b: !tile.buf<[16, 32], f16, l1>) {
+  // expected-error@+1 {{GM->L1 requires a contiguous last dimension (stride 1) on the GM tensor_view, got stride 16}}
+  tile.copy %v -> %b : !tv.tensor_view<16x32xf16, strides=[1, 16]>, !tile.buf<[16, 32], f16, l1>
+  return
+}
+
+
+// -----
+
+func.func @gm_ub_make_tensor_view_column_major(%src: !tt.ptr<f32>, %b: !tile.buf<[16, 32], f32, ub>) {
+  %c16 = arith.constant 16 : index
+  %c32 = arith.constant 32 : index
+  %s1 = arith.constant 1 : index
+  %s16 = arith.constant 16 : index
+  %base = tv.make_tensor_view %src, sizes = [%c16, %c32], strides = [%s1, %s16] : !tt.ptr<f32> -> !tv.tensor_view<?x?xf32, strides=[?, ?]>
+  // expected-error@+1 {{GM->UB requires a contiguous last dimension (stride 1) on the GM tensor_view, got stride 16}}
+  tile.copy %base -> %b : !tv.tensor_view<?x?xf32, strides=[?, ?]>, !tile.buf<[16, 32], f32, ub>
+  return
+}

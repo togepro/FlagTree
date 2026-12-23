@@ -138,7 +138,7 @@ Mapping into TLE: derived by default = `dma_mode` (explicit override allowed for
   `pre_relu` together, and each capability row independently allows `NO_RELU`/`NORMAL_RELU`
   with any `pre_quant` row.
 * `pre_quant` is only the pre-quantization stage mode; it does not require identical source
-  and destination dtypes. Direct conversion pairs (`f32→i8/u8`, `i32→u8/f16`, same dtype)
+  and destination dtypes. Direct conversion pairs (`f32→i8/u8`, `i32→f16`, same dtype)
   use `NO_QUANT`; the destination dtype and matching library helper/overload perform the
   conversion. When `quant_scale` is present, TLE v1 derives only the `QF*` modes
   (f32→f16/bf16/f32); other scaled combinations are rejected in v1 (library/capability
@@ -376,7 +376,7 @@ view can be genuinely ambiguous.
 | route / engine / pipe | `(src.space, dst.space)` with a GM `tv.tensor_view` counted as GM; pipe is fixed by the HIVM op (§1.1) |
 | tile extents | local buffer shape and GM `tv.tensor_view` shape, compared logically; must agree |
 | `dma_mode` (fixpipe) | explicit `params.dma_mode` if set; else dst rank 4 fractal → `NZ2NZ`; dst rank 2 with shape `src.logical[M,N]` → `NZ2ND`; dst rank 2 with shape `[N,M]` and non-square → `NZ2DN`; square/ambiguous or unavailable logical source shape → error (require explicit override) |
-| `pre_quant` (fixpipe) | dtype pair + `quant_scale` presence. No scale: f32→f16 `F322F16`, f32→bf16 `F322BF16`, i32→i8 `S322I8`; direct-conversion pairs `NO_QUANT` mirroring the HIVM contract (f32→f32, i32→i32/i16/f16/u8, f32→i8/u8); any other pair is rejected by frontend and verifier. With `quant_scale`: f32→f16 `QF322F16_PRE`, f32→bf16 `QF322BF16_PRE`, f32→f32 `QF322F32_PRE`; other pairs error and `QF*` requires the scale operand (v1 restriction). `QF322BF16_PRE` is GM-only in C310 profile |
+| `pre_quant` (fixpipe) | dtype pair + `quant_scale` presence. No scale: f32→f16 `F322F16`, f32→bf16 `F322BF16`, i32→i8 `S322I8`; direct-conversion pairs `NO_QUANT` mirroring the HIVM contract (f32→f32, i32→i32/i16/f16, f32→i8/u8); any other pair is rejected by frontend and verifier. With `quant_scale`: f32→f16 `QF322F16_PRE`, f32→bf16 `QF322BF16_PRE`, f32→f32 `QF322F32_PRE`; other pairs error and `QF*` requires the scale operand (v1 restriction). `QF322BF16_PRE` is GM-only in C310 profile |
 | `bias_len` (l12bt) | static `src.shape[-1]` when `params.bias_len` is `None`; must be compile-time static in v1 (dynamic rejected) |
 | `is_transposed` (l12l0) | `params.transpose` only (default false); no automatic mirrored-shape inference |
 | `is_transposed` (load_scale) | always false (only supported value) |
@@ -539,6 +539,7 @@ Route-independent (for DMA endpoints):
   be legal for the derived/selected `pre_quant` (or same dtype with `NO_QUANT`);
 * `src.space != dst.space` for DMA routes (same-space copies are UB→UB `hivm.copy` or
   rejected);
+* TensorView endpoints may not mix with legacy pointer/pointer-tensor endpoints;
 * `quant_scale` present only on L0C fixpipe routes and only for v1-supported QF* derivations;
 * `bias_len` static attr with compile-time `1..1024`; `dma_mode`, if explicit, consistent
   with destination rank/shape; `NO_ALLOCATE` only with GM→L1 nd2nz; `mx_scale` and
@@ -548,7 +549,9 @@ Route-independent (for DMA endpoints):
   legacy pointer/pointer-tensor paths stay on the legacy validation path).
 
 Route-specific (mirrors TLA's frontend checks; see appendix B):
-* GM→UB / UB→GM: matching logical shape; last dim contiguous; 32-byte burst alignment (UB side).
+* GM→UB / UB→GM: matching logical shape; last-dimension stride must be 1 for all ranks
+  (including rank-1); 32-byte burst alignment (UB side). Static stride constants carried by
+  `tv.make_tensor_view` are validated in the verifier and frontend.
 * GM→L1 `nd2nz`: `dst.space == L1`; GM base view rank 2 with contiguous last dim; dst either
   logical rank 2 (layout pass materializes fractal) or physical rank 4 `[*,*,16,C0]` with
   `C0 = 8` for f32, `16` for f16/bf16, `32` for fp8; dtype ∈ {f16, bf16, f32} (+ fp8
@@ -837,7 +840,7 @@ GM endpoints are base unencoded `!tv.tensor_view`; local endpoints are `!tile.bu
 * **L0C→GM/UB/L1**: L0C src f32/i32; `dma_mode` derived from destination rank/shape
   (NZ2NZ rank-4 fractal; NZ2ND matching 2-D shape; NZ2DN transposed non-square 2-D;
   square ambiguous needs explicit override); `pre_quant` derived, including direct
-  `NO_QUANT` pairs f32→i8/u8, i32→u8/f16, same dtype; `quant_scale` only v1 QF*
+  `NO_QUANT` pairs f32→i8/u8, i32→f16, same dtype; `quant_scale` only v1 QF*
   derivations; `relu` all modes exposed with capability filtering; L0C→UB NZ2NZ requires
   4-D blocked destination and block stride ≤ 65535; `split_channels`/`pad_c0` only L0C→L1;
   `ub_split`/`ub_sub_block` only L0C→UB; omit `sub_block_idx` when dual split.

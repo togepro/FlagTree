@@ -492,3 +492,76 @@ def test_gm_buffer_endpoint_rejected():
     buf = buffer(None, buffer_type(tl.float32, [64], space=GMSpace()))
     with pytest.raises(ValueError, match="GM copy endpoint must be a base !tv.tensor_view"):
         normalize_copy_params(buf, buf, None)
+
+
+@triton.jit
+def k_legacy_ub_to_ptr(X):
+    a = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, X, [64])
+
+
+def test_legacy_ub_buffer_to_scalar_ptr_copy():
+    mlir = compile_to_hivm(k_legacy_ub_to_ptr, {"X": "*fp32"})
+    assert "memref.copy" in mlir
+
+
+@triton.jit
+def k_bad_mixed_view_pointer(src):
+    view = tle.make_tensor_view(src, shape=[64], strides=[1])
+    tle.dsa.copy(view, src, [64])
+
+
+@triton.jit
+def k_bad_l1_l0_multiple(X):
+    a = tle.dsa.alloc((16, 8), tl.float16, tle.dsa.ascend.L1)
+    b = tle.dsa.alloc((16, 8), tl.float16, tle.dsa.ascend.L0A)
+    tle.dsa.copy(a, b)
+
+
+@triton.jit
+def k_bad_l1_l0_inner(X):
+    a = tle.dsa.alloc((4, 4, 16, 4), tl.float16, tle.dsa.ascend.L1)
+    b = tle.dsa.alloc((4, 4, 16, 4), tl.float16, tle.dsa.ascend.L0A)
+    tle.dsa.copy(a, b)
+
+
+@triton.jit
+def k_bad_i32_u8_noquant(X):
+    a = tle.dsa.alloc((2, 1, 16, 16), tl.int32, tle.dsa.ascend.L0C)
+    b = tle.dsa.alloc((16, 32), tl.uint8, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b, params=CopyParams(dma_mode=FixpipeDMAMode.NZ2ND))
+
+
+@triton.jit
+def k_bad_nz2nz_block_stride(X):
+    a = tle.dsa.alloc((16, 16), tl.float32, tle.dsa.ascend.L0C)
+    b = tle.dsa.alloc((1, 300, 16, 16), tl.float16, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b, params=CopyParams(dma_mode=FixpipeDMAMode.NZ2NZ))
+
+
+@triton.jit
+def k_bad_gm_ub_column_major(src):
+    view = tle.make_tensor_view(src, shape=[16, 32], strides=[1, 16])
+    ub = tle.dsa.alloc((16, 32), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(view, ub)
+
+
+@triton.jit
+def k_bad_gm_l1_column_major(src):
+    view = tle.make_tensor_view(src, shape=[16, 32], strides=[1, 16])
+    l1 = tle.dsa.alloc((16, 32), tl.float16, tle.dsa.ascend.L1)
+    tle.dsa.copy(view, l1)
+
+
+@pytest.mark.parametrize("kernel, signature, message", [
+    (k_bad_mixed_view_pointer, {"src": "*fp32"}, "cannot mix a tensor_view endpoint"),
+    (k_bad_l1_l0_multiple, {"X": "*fp32"}, "multiples of 16"),
+    (k_bad_l1_l0_inner, {"X": "*fp32"}, "inner dimensions"),
+    (k_bad_i32_u8_noquant, {"X": "*fp32"}, "unsupported fixpipe source/destination dtype pair"),
+    (k_bad_nz2nz_block_stride, {"X": "*fp32"}, "block stride exceeds 65535"),
+    (k_bad_gm_ub_column_major, {"src": "*fp32"}, "contiguous last dimension"),
+    (k_bad_gm_l1_column_major, {"src": "*fp16"}, "contiguous last dimension"),
+])
+def test_copy_third_round_contracts(kernel, signature, message):
+    with pytest.raises(Exception, match=message):
+        compile_to_hivm(kernel, signature)

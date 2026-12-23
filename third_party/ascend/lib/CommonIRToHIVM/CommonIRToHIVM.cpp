@@ -1373,6 +1373,17 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
     Value src = op.getOperand(0);
     Value dst = op.getOperand(1);
 
+    auto isTypedEndpoint = [](Type type) {
+      return isa<tile::BufType, tv::TensorViewType, MemRefType>(type);
+    };
+    auto isViewEndpoint = [](Type type) {
+      return isa<tv::TensorViewType>(type);
+    };
+    if ((isViewEndpoint(src.getType()) && !isTypedEndpoint(dst.getType())) ||
+        (isViewEndpoint(dst.getType()) && !isTypedEndpoint(src.getType())))
+      return op.emitOpError("tile.copy cannot mix a tensor_view endpoint with "
+                            "a legacy pointer/pointer-tensor endpoint");
+
     if (isTensorOfPointer(src.getType())) {
       lowerScatteredLoad(op, src, dst, rewriter);
       return success();
@@ -1382,7 +1393,8 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
       return success();
     }
 
-    if (isTritonPointerLike(src.getType())) {
+    if (isTritonPointerLike(src.getType()) ||
+        isTritonPointerLike(dst.getType())) {
       Value srcMem = getAsMemRef(src, rewriter);
       Value dstMem = getAsMemRef(dst, rewriter);
       rewriter.replaceOpWithNewOp<memref::CopyOp>(op, srcMem, dstMem);
@@ -1470,14 +1482,36 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
     if (l1ToL0) {
       auto srcShape = getEndpointShape(src);
       auto dstShape = getEndpointShape(dst);
+      auto srcElem = getEndpointElementType(src);
+      if (!srcElem || !(srcElem->isF16() || srcElem->isBF16() ||
+                         srcElem->isF32()))
+        return op.emitOpError(
+            "L1->L0A/B copies require f16, bf16, or f32 element types");
+      int64_t c0 = srcElem->isF32() ? 8 : 16;
       auto isL12L0Shape = [&](std::optional<ArrayRef<int64_t>> shape) {
-        return shape && (shape->size() == 2 || shape->size() == 4) &&
-               hasStaticPositiveShape(shape);
+        if (!shape || (shape->size() != 2 && shape->size() != 4) ||
+            !hasStaticPositiveShape(shape))
+          return false;
+        return shape->size() != 4 || ((*shape)[2] == 16 && (*shape)[3] == c0);
       };
       if (!isL12L0Shape(srcShape) || !isL12L0Shape(dstShape))
         return op.emitOpError(
             "L1->L0A/B requires static positive rank-2 or rank-4 source and "
-            "destination shapes");
+            "destination shapes with (16, C0) inner dimensions for rank-4 "
+            "views");
+      int64_t mn = 0, k = 0;
+      if (dstShape->size() == 4) {
+        mn = (*dstShape)[1] * (*dstShape)[2];
+        k = (*dstShape)[0] * (*dstShape)[3];
+      } else if (*dstSpace == hivm::AddressSpace::L0A) {
+        mn = (*dstShape)[0];
+        k = (*dstShape)[1];
+      } else {
+        mn = (*dstShape)[1];
+        k = (*dstShape)[0];
+      }
+      if (k % 16 != 0 || mn % 16 != 0)
+        return op.emitOpError("L1->L0A/B K and M/N must be multiples of 16");
     }
 
     hivm::FixpipeDMAModeAttr fixpipeDmaMode;
@@ -1499,6 +1533,18 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
         if (failed(derived))
           return failure();
         fixpipeDmaMode = *derived;
+      }
+      if (fixpipeDmaMode.getValue() == hivm::FixpipeDMAMode::NZ2NZ &&
+          *dstSpace == hivm::AddressSpace::UB) {
+        auto dstShape = getEndpointShape(dst);
+        if (dstShape && dstShape->size() == 4 &&
+            hasStaticPositiveShape(dstShape)) {
+          __int128 blockStride =
+              static_cast<__int128>((*dstShape)[1]) * (*dstShape)[2] * 16;
+          if (blockStride > 65535)
+            return op.emitOpError(
+                "NZ2NZ UB destination block stride exceeds 65535 elements");
+        }
       }
     }
 

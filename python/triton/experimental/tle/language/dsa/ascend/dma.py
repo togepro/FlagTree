@@ -141,6 +141,30 @@ def _shape_of(value: Any):
         return None
 
 
+def _static_last_stride(value: Any):
+    strides = getattr(value, "strides", None)
+    if strides is None:
+        strides = getattr(getattr(value, "type", None), "strides", None)
+    if not strides:
+        return None
+    try:
+        entries = [_unwrap_if_constexpr(entry) for entry in strides]
+    except Exception:
+        return None
+    if not entries:
+        return None
+    last = entries[-1]
+    return last if isinstance(last, int) and not isinstance(last, bool) else None
+
+
+def _require_contiguous_last_dim(value: Any, route: str):
+    last = _static_last_stride(value)
+    if last is not None and last != 1:
+        raise ValueError(
+            f"tle.dsa.copy route {route} requires a contiguous last dimension "
+            f"(stride 1) on the GM tensor_view, got stride {last}")
+
+
 def _dtype_of(value: Any):
     dt = getattr(value, "dtype", None)
     if dt is None:
@@ -197,7 +221,6 @@ def _derive_pre_quant(src_dt: str, dst_dt: str, has_scale: bool) -> str:
         ("i32", "i32"),
         ("i32", "i16"),
         ("i32", "f16"),
-        ("i32", "u8"),
         ("f32", "i8"),
         ("f32", "u8"),
     }
@@ -206,7 +229,7 @@ def _derive_pre_quant(src_dt: str, dst_dt: str, has_scale: bool) -> str:
     raise ValueError(
         f"unsupported fixpipe source/destination dtype pair {src_dt}->{dst_dt}; "
         "the fixpipe contract supports f32->f16/f32/i8/u8, "
-        "f32->bf16, i32->i8/i32/i16/f16/u8, and scaled f32->f16/bf16/f32"
+        "f32->bf16, i32->i8/i32/i16/f16, and scaled f32->f16/bf16/f32"
     )
 
 
@@ -369,6 +392,11 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
             "L1->L0A/B, L1->BT, L0C->GM/UB/L1, and UB->UB"
         )
 
+    if route in {("gm", "ub"), ("gm", "l1")}:
+        _require_contiguous_last_dim(src, f"{src_space}->{dst_space}")
+    elif route == ("ub", "gm"):
+        _require_contiguous_last_dim(dst, f"{src_space}->{dst_space}")
+
     def reject_unless(name, allowed):
         if values[name] is not None and route not in allowed:
             allowed_routes = ", ".join(f"{a}->{b}" for a, b in sorted(allowed))
@@ -403,6 +431,10 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
             raise ValueError(
                 f"UB<->L1 copies require f16, bf16, or f32 element types, got {src_dt}")
     if route in {("l1", "l0a"), ("l1", "l0b")}:
+        if src_dt not in ("f16", "bf16", "f32"):
+            raise ValueError(
+                f"L1->L0A/B copies require f16, bf16, or f32 element types, got {src_dt}")
+        c0 = 8 if src_dt == "f32" else 16
         for role, shape in (("source", src_shape), ("destination", dst_shape)):
             if (shape is None or len(shape) not in (2, 4) or
                     any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
@@ -410,9 +442,19 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
                 raise ValueError(
                     f"L1->L0A/B requires static positive rank-2 or rank-4 "
                     f"{role} shapes, got {shape}")
-        if src_dt not in ("f16", "bf16", "f32"):
-            raise ValueError(
-                f"L1->L0A/B copies require f16, bf16, or f32 element types, got {src_dt}")
+            if len(shape) == 4 and (shape[-2], shape[-1]) != (16, c0):
+                raise ValueError(
+                    "L1->L0A/B physical views require (16, C0) inner dimensions "
+                    f"({16}, {c0}), got {shape}")
+        if len(dst_shape) == 4:
+            mn = dst_shape[1] * dst_shape[2]
+            k = dst_shape[0] * dst_shape[3]
+        elif route == ("l1", "l0a"):
+            mn, k = dst_shape[0], dst_shape[1]
+        else:
+            mn, k = dst_shape[1], dst_shape[0]
+        if k % 16 != 0 or mn % 16 != 0:
+            raise ValueError("L1->L0A/B K and M/N must be multiples of 16")
     if route == ("l1", "bt"):
         if (src_dt, dst_dt) not in {
             ("f16", "f32"), ("bf16", "f32"), ("f32", "f32"), ("i32", "i32")
@@ -501,6 +543,12 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     has_quant_scale = values["quant_scale"] is not None
     if route[0] == "l0c":
         dma_mode = _derive_dma_mode(values["dma_mode"], src, dst)
+        if (route == ("l0c", "ub") and dma_mode == "nz2nz" and
+                dst_shape is not None and len(dst_shape) == 4):
+            block_stride = dst_shape[1] * dst_shape[2] * 16
+            if block_stride > 65535:
+                raise ValueError(
+                    "NZ2NZ UB destination block stride exceeds 65535 elements")
         pre_quant = _derive_pre_quant(src_dt, dst_dt, has_quant_scale)
         if values["quant_scale"] is not None:
             qs = values["quant_scale"]

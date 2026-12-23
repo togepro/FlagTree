@@ -26,13 +26,13 @@ tt.func public @rank2_gather_index_cast_strides(%src: !tt.ptr<f32>, %dst: !tt.pt
 
 tt.func public @trunci_constant_stride(%src: !tt.ptr<f32>, %ub: !tile.buf<[16], f32, ub>) {
   %c16 = arith.constant 16 : index
-  %c256 = arith.constant 256 : i64
-  %trunc = arith.trunci %c256 : i64 to i8
+  %c257 = arith.constant 257 : i64
+  %trunc = arith.trunci %c257 : i64 to i8
   %stride = arith.index_cast %trunc : i8 to index
   %base = tv.make_tensor_view %src, sizes = [%c16], strides = [%stride] : !tt.ptr<f32> -> !tv.tensor_view<?xf32, strides=[?]>
   tile.copy %base -> %ub : !tv.tensor_view<?xf32, strides=[?]>, !tile.buf<[16], f32, ub>
   tt.return
 }
 // CHECK-LABEL: tt.func public @trunci_constant_stride
-// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [16], strides: [0]
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [16], strides: [1]
 // CHECK: hivm.hir.load

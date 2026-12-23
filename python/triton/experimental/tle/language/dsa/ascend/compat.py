@@ -329,6 +329,11 @@ def copy(src, dst, shape=None, inter_no_alias=None, *, params=None, _semantic=No
     params = _unwrap_if_constexpr(params)
     src_dma = _dma.is_dma_endpoint(src)
     dst_dma = _dma.is_dma_endpoint(dst)
+    if ((_dma.is_tensor_view(src) or _dma.is_tensor_view(dst)) and
+            not (src_dma and dst_dma)):
+        raise ValueError(
+            "tle.dsa.copy cannot mix a tensor_view endpoint with a legacy "
+            "pointer/pointer-tensor endpoint")
     if src_dma and dst_dma:
         if shape is not None:
             warnings.warn(
