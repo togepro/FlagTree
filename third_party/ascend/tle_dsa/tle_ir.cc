@@ -36,9 +36,12 @@ constexpr unsigned kIntegerAttrBitWidth = 64;
 // Convert an address-space attribute to a CommonIR MemorySpace enum. The DSA
 // layer passes a hivm::AddressSpaceAttr (from ascend's get_target_attribute);
 // decode it so buffers carry their real space (L1/L0A/...). Unknown
-// spaces are rejected instead of silently becoming UB.
+// spaces are rejected instead of silently becoming UB; a null attribute keeps
+// the default UB space.
 static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
   using MS = mlir::triton::tile::MemorySpace;
+  if (!attr)
+    return MS::UB;
 #ifndef __LLVM_MAJOR_VERSION_22_COMPATIBLE__
   if (auto as = attr.dyn_cast_or_null<mlir::hivm::AddressSpaceAttr>()) {
     switch (as.getAddressSpace()) {

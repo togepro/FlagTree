@@ -207,11 +207,52 @@ func.func @l1_l0_rank3_contract(%a: !tile.buf<[1, 16, 16], f16, l1>, %b: !tile.b
   return
 }
 
+
 // -----
 
-func.func @quant_scale_without_fixpipe(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], f16, ub>, %q: f32) {
-  // expected-error@+1 {{quant_scale requires fixpipe pre_quant metadata}}
-  tile.copy %a -> %b quant_scale(%q : f32)
-    : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], f16, ub>
+func.func @quant_scale_non_f32(%a: !tile.buf<[64], f32, ub>, %b: tensor<64x!tt.ptr<f32>>, %m: tensor<64xi1>) {
+  // expected-error@+1 {{quant_scale operand must have f32 type}}
+  tile.copy %a -> %b quant_scale(%m : tensor<64xi1>) : !tile.buf<[64], f32, ub>, tensor<64x!tt.ptr<f32>>
+  return
+}
+
+// -----
+
+func.func @mixed_shared_ub_copy(%a: !tile.buf<[64], f32, shared>, %b: !tile.buf<[64], f32, ub>) {
+  // expected-error@+1 {{unsupported mixed, same-space, or non-on-chip buffer copy endpoints}}
+  tile.copy %a -> %b : !tile.buf<[64], f32, shared>, !tile.buf<[64], f32, ub>
+  return
+}
+
+// -----
+
+func.func @same_space_shared_copy(%a: !tile.buf<[64], f32, shared>, %b: !tile.buf<[64], f32, shared>) {
+  // expected-error@+1 {{unsupported mixed, same-space, or non-on-chip buffer copy endpoints}}
+  tile.copy %a -> %b : !tile.buf<[64], f32, shared>, !tile.buf<[64], f32, shared>
+  return
+}
+
+// -----
+
+func.func @l0c_malformed_explicit_mode(%a: !tile.buf<[2, 1, 16, 8], f32, l0c>, %b: !tile.buf<[16, 32], f16, ub>) {
+  // expected-error@+1 {{L0C fixpipe source must have a static positive rank-2 shape or a rank-4 fractal shape ending in 16x16}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd>}
+    : !tile.buf<[2, 1, 16, 8], f32, l0c>, !tile.buf<[16, 32], f16, ub>
+  return
+}
+
+// -----
+
+func.func @ub_ub_shape_mismatch(%a: !tile.buf<[64], f32, ub>, %b: !tile.buf<[128], f32, ub>) {
+  // expected-error@+1 {{source and destination shapes must match for ub -> ub}}
+  tile.copy %a -> %b : !tile.buf<[64], f32, ub>, !tile.buf<[128], f32, ub>
+  return
+}
+
+// -----
+
+func.func @gm_l1_nd2nz_bad_c0(%v: !tv.tensor_view<16x32xf32, strides=[32, 1]>, %l1: !tile.buf<[2, 2, 16, 4], f32, l1>) {
+  // expected-error@+1 {{GM->L1 nd2nz requires a matching rank-2 logical destination or a rank-4 fractal destination with inner shape 16xC0 for the element type}}
+  tile.copy %v -> %l1 : !tv.tensor_view<16x32xf32, strides=[32, 1]>, !tile.buf<[2, 2, 16, 4], f32, l1>
   return
 }

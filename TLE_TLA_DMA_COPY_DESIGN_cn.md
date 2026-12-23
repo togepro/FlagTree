@@ -496,13 +496,17 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
 * DMA 路由要求 `src.space != dst.space`（同空间 copy 是 UB→UB 的 `hivm.copy` 或被拒绝）；
 * `quant_scale` 仅用于 L0C fixpipe 路由，且 v1 只支持 QF* 推导；
 * `bias_len` 为静态属性且编译期 `1..1024`；显式 `dma_mode` 与目标 rank/shape 一致；
-  `NO_ALLOCATE` 仅 GM→L1 nd2nz；`mx_scale` 与 `cache_policy` 互斥。
+  `NO_ALLOCATE` 仅 GM→L1 nd2nz；`mx_scale` 与 `cache_policy` 互斥；
+* UB→UB 本地 copy 同样校验 shape；DMA 与非 on-chip buffer 混合端点以及同空间非 Ascend
+  buffer copy 被拒绝（通用跨空间非 Ascend copy 和旧 pointer/pointer-tensor 路径继续走
+  旧校验路径）。
 
 与路由相关（对应 TLA 前端检查；见附录 B）：
 * GM→UB / UB→GM：逻辑 shape 一致；最后一维连续；UB 侧 32 字节 burst 对齐。
 * GM→L1 `nd2nz`：`dst.space == L1`；GM base view 为 rank 2 且最后一维连续；dst 可以是
-  逻辑 rank 2（布局 pass 物化 fractal）或物理 rank 4 `[*,*,16,C0]`；dtype ∈ {f16,
-  bf16, f32}（+ 实验性 fp8）；f32 需要 32B 对齐。
+  逻辑 rank 2（布局 pass 物化 fractal）或物理 rank 4 `[*,*,16,C0]`，其中 f32 的 `C0 = 8`、
+  f16/bf16 的 `C0 = 16`、fp8 的 `C0 = 32`；dtype ∈ {f16, bf16, f32}（+ 实验性 fp8）；
+  f32 需要 32B 对齐。
 * GM→L1 `load_scale`：设置 `mx_scale`；无 `cache_policy`；`int8/uint8`；src 逻辑
   `(rows, K//32)`，dst 4-D `(rows//16, (K//32+1)//2, 16, 2)`（或等效逻辑形状）；K 连续。
 * UB→L1：dtype 匹配（950：f16/bf16/f32），最后一维连续，32B 对齐。
@@ -510,8 +514,9 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
 * L1→BT：dtype 检查；静态 `bias_len` 存在（前端填静态默认值）。
 * L1→L0A/B：dtype 匹配且 ∈ {f16, bf16, f32}；K、M/N 为 16 的倍数；rank 2 或物理
   rank 4 且内维 `(16, C0)`；L0A 逻辑 `[M,K]`，L0B 逻辑 `[K,N]`；`transpose` 仅用于此处。
-* L0C→{GM,UB,L1}：`src.space == L0C`；需要时存在 `fixpipe` 属性；`dma_mode` 由目标
-  rank/shape 推导（允许显式覆盖并校验一致）；rank-2 目标 shape 等于源逻辑 `[M,N]` →
+* L0C→{GM,UB,L1}：`src.space == L0C`；源 shape 必须为正能量 rank-2 或以 `16x16` 结尾的
+  rank-4 fractal（无论是否显式给出 `dma_mode` 都校验）；需要时存在 `fixpipe` 属性；
+  `dma_mode` 由目标 rank/shape 推导（允许显式覆盖并校验一致）；rank-2 目标 shape 等于源逻辑 `[M,N]` →
   `NZ2ND`，转置 `[N,M]` 非方阵 → `NZ2DN`；rank-4 fractal 目标 → `NZ2NZ`；方阵歧义需要
   显式覆盖。`ub_split != SINGLE` 时拒绝 `ub_sub_block`；`split_channels`/`pad_c0` 仅
   L0C→L1；NZ2NZ 目标 block stride ≤ 65535 个元素；`relu`/`quant_scale` 交由 capability

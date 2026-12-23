@@ -221,9 +221,32 @@ def _logical_l0c_shape(shape):
     return None
 
 
+def _validate_l0c_source_shape(shape):
+    if (shape is None or len(shape) not in (2, 4) or
+            any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in shape)):
+        raise ValueError(
+            "L0C fixpipe source must have a static positive rank-2 shape or a "
+            f"rank-4 fractal shape ending in 16x16, got {shape}")
+    if len(shape) == 4 and (shape[2] != 16 or shape[3] != 16):
+        raise ValueError(
+            "L0C fixpipe source must have a static positive rank-2 shape or a "
+            f"rank-4 fractal shape ending in 16x16, got {shape}")
+
+
+def _nd2nz_c0(src_dt: str):
+    if src_dt == "f32":
+        return 8
+    if src_dt in ("f16", "bf16"):
+        return 16
+    if src_dt.startswith("fp8"):
+        return 32
+    return None
+
+
 def _derive_dma_mode(dma_mode, src, dst) -> str:
     dst_shape = _shape_of(dst)
     src_shape = _shape_of(src)
+    _validate_l0c_source_shape(src_shape)
     logical = _logical_l0c_shape(src_shape)
     if dma_mode is not None:
         mode = dma_mode.value if isinstance(dma_mode, FixpipeDMAMode) else dma_mode
@@ -306,6 +329,11 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     dst_space = _space_name(dst)
     if src_space is None or dst_space is None:
         raise ValueError("tle.dsa.copy buffer endpoints require a memory space")
+    for endpoint, space in ((src, src_space), (dst, dst_space)):
+        if is_buffer(endpoint) and space == "gm":
+            raise ValueError(
+                "GM copy endpoint must be a base !tv.tensor_view, not a GM "
+                "!tile.buf; GM buffers cannot be tile.alloc'd")
     route = (src_space, dst_space)
     src_shape = _shape_of(src)
     dst_shape = _shape_of(dst)
@@ -361,7 +389,8 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     reject_unless("ub_split", {("l0c", "ub")})
     reject_unless("ub_sub_block", {("l0c", "ub")})
 
-    if route in {("gm", "ub"), ("ub", "gm"), ("ub", "l1"), ("l1", "ub")}:
+    if route in {("gm", "ub"), ("ub", "gm"), ("ub", "l1"), ("l1", "ub"),
+                 ("ub", "ub")}:
         require_same_shape()
     mx_scale_route = route == ("gm", "l1") and values["mx_scale"] is True
     if (route[0] != "l0c" and route != ("l1", "bt") and not mx_scale_route
@@ -429,10 +458,14 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
                             f"GM->L1 nd2nz destination shape {dst_shape} must match "
                             f"the logical source shape {src_shape}")
                 elif len(dst_shape) == 4:
-                    if (any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
-                            for d in dst_shape) or dst_shape[2] != 16):
+                    expected_c0 = _nd2nz_c0(src_dt)
+                    if (expected_c0 is None or
+                            any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                                for d in dst_shape) or dst_shape[2] != 16 or
+                            dst_shape[3] != expected_c0):
                         raise ValueError(
-                            f"GM->L1 nd2nz rank-4 fractal destination must have positive dims ending in 16, got {dst_shape}")
+                            "GM->L1 nd2nz rank-4 fractal destination must have "
+                            f"positive dims ending in 16x{expected_c0}, got {dst_shape}")
                 else:
                     raise ValueError(
                         f"GM->L1 nd2nz destination must be rank 2 or rank 4, got {dst_shape}")

@@ -540,13 +540,17 @@ Route-independent (for DMA endpoints):
 * `quant_scale` present only on L0C fixpipe routes and only for v1-supported QF* derivations;
 * `bias_len` static attr with compile-time `1..1024`; `dma_mode`, if explicit, consistent
   with destination rank/shape; `NO_ALLOCATE` only with GM→L1 nd2nz; `mx_scale` and
-  `cache_policy` mutually exclusive.
+  `cache_policy` mutually exclusive;
+* UB→UB local copies follow the same shape check; mixed DMA/non-on-chip buffer endpoints and
+  same-space non-Ascend buffer copies are rejected (generic cross-space non-Ascend copies and
+  legacy pointer/pointer-tensor paths stay on the legacy validation path).
 
 Route-specific (mirrors TLA's frontend checks; see appendix B):
 * GM→UB / UB→GM: matching logical shape; last dim contiguous; 32-byte burst alignment (UB side).
 * GM→L1 `nd2nz`: `dst.space == L1`; GM base view rank 2 with contiguous last dim; dst either
-  logical rank 2 (layout pass materializes fractal) or physical rank 4 `[*,*,16,C0]`;
-  dtype ∈ {f16, bf16, f32} (+ fp8 experimental); f32 32B alignment.
+  logical rank 2 (layout pass materializes fractal) or physical rank 4 `[*,*,16,C0]` with
+  `C0 = 8` for f32, `16` for f16/bf16, `32` for fp8; dtype ∈ {f16, bf16, f32} (+ fp8
+  experimental); f32 32B alignment.
 * GM→L1 `load_scale`: `mx_scale` set; no `cache_policy`; `int8/uint8`; src logical
   `(rows, K//32)`, dst 4-D `(rows//16, (K//32+1)//2, 16, 2)` (or accepted logical shape);
   contiguous K.
@@ -556,7 +560,8 @@ Route-specific (mirrors TLA's frontend checks; see appendix B):
 * L1→L0A/B: matching dtype ∈ {f16, bf16, f32}; K, M/N multiples of 16; rank 2 or physical
   rank 4 with inner `(16, C0)`; L0A logical `[M,K]`, L0B logical `[K,N]`;
   `transpose` only here.
-* L0C→{GM,UB,L1}: `src.space == L0C`; `fixpipe` attr present when needed;
+* L0C→{GM,UB,L1}: `src.space == L0C`; source shape rank-2 positive or rank-4 fractal ending
+  in `16x16` (validated regardless of explicit `dma_mode`); `fixpipe` attr present when needed;
   `dma_mode` derived from dst rank/shape (explicit override allowed, validated consistent);
   rank-2 destination: shape equals source logical `[M,N]` → `NZ2ND`, transposed `[N,M]`
   non-square → `NZ2DN`; rank-4 fractal destination → `NZ2NZ`; square ambiguous requires

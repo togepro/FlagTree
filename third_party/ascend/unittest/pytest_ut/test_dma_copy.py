@@ -434,3 +434,61 @@ def test_l0c_constexpr_dma_mode():
 def test_copy_contract_rejects_bad_ir(kernel, signature, message):
     with pytest.raises(Exception, match=message):
         compile_to_hivm(kernel, signature)
+
+
+@triton.jit
+def k_to_buffer_default_space(x):
+    offsets = tl.arange(0, 16)
+    value = tl.load(x + offsets)
+    buf = tle.dsa.to_buffer(value)
+    back = tle.dsa.to_tensor(buf)
+    tl.store(x + offsets, back)
+
+
+def test_to_buffer_default_space_is_ub():
+    mlir = compile_to_hivm(k_to_buffer_default_space, {"x": "*fp32"})
+    assert "address_space<ub>" in mlir
+
+
+@triton.jit
+def k_bad_l0c_source_shape(X):
+    a = tle.dsa.alloc((2, 1, 16, 8), tl.float32, tle.dsa.ascend.L0C)
+    b = tle.dsa.alloc((16, 32), tl.float16, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b, params=CopyParams(dma_mode=FixpipeDMAMode.NZ2ND))
+
+
+@triton.jit
+def k_bad_ub_ub_shape(X):
+    a = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.UB)
+    b = tle.dsa.alloc((128,), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b)
+
+
+@triton.jit
+def k_bad_nd2nz_c0(src):
+    view = tle.make_tensor_view(src, shape=[16, 32], strides=[32, 1])
+    l1 = tle.dsa.alloc((2, 2, 16, 4), tl.float32, tle.dsa.ascend.L1)
+    tle.dsa.copy(view, l1)
+
+
+@pytest.mark.parametrize("kernel, signature, message", [
+    (k_bad_l0c_source_shape, {"X": "*fp32"}, "L0C fixpipe source must have a static positive rank-2 shape"),
+    (k_bad_ub_ub_shape, {"X": "*fp32"}, "requires matching source and destination shapes"),
+    (k_bad_nd2nz_c0, {"src": "*fp32"}, "ending in 16x8"),
+])
+def test_copy_review_contracts(kernel, signature, message):
+    with pytest.raises(Exception, match=message):
+        compile_to_hivm(kernel, signature)
+
+
+def test_gm_buffer_endpoint_rejected():
+    from types import SimpleNamespace
+    from triton.experimental.tle.language.dsa.ascend.types import buffer, buffer_type
+    from triton.experimental.tle.language.dsa.ascend.dma import normalize_copy_params
+
+    class GMSpace:
+        real_address_space = SimpleNamespace(name="GM")
+
+    buf = buffer(None, buffer_type(tl.float32, [64], space=GMSpace()))
+    with pytest.raises(ValueError, match="GM copy endpoint must be a base !tv.tensor_view"):
+        normalize_copy_params(buf, buf, None)

@@ -71,6 +71,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/LogicalResult.h"
@@ -225,21 +226,52 @@ static Value getAsMemRef(Value val, PatternRewriter &rewriter) {
       ->getResult(0);
 }
 
-static std::optional<int64_t> getFoldedConstantInt(Value value,
+static std::optional<unsigned> getIntegerWidth(Type type) {
+  if (auto intTy = dyn_cast<IntegerType>(type))
+    return intTy.getWidth();
+  if (type.isIndex())
+    return IndexType::kInternalStorageBitWidth;
+  return std::nullopt;
+}
+
+static std::optional<APInt> getFoldedConstantAPInt(Value value,
                                                    unsigned depth = 0) {
   if (!value || depth > 8)
     return std::nullopt;
-  if (auto constant = getConstantIntValue(value))
-    return constant;
+  if (auto constant = value.getDefiningOp<arith::ConstantOp>()) {
+    if (auto intAttr = dyn_cast<IntegerAttr>(constant.getValue())) {
+      APInt bits = intAttr.getValue();
+      if (auto width = getIntegerWidth(value.getType());
+          width && bits.getBitWidth() != *width)
+        bits = bits.sextOrTrunc(*width);
+      return bits;
+    }
+  }
   Operation *def = value.getDefiningOp();
   if (!def || def->getNumOperands() != 1)
     return std::nullopt;
   StringRef name = def->getName().getStringRef();
-  if (name == "arith.index_cast" || name == "arith.index_castui" ||
-      name == "arith.extsi" || name == "arith.extui" ||
-      name == "arith.trunci")
-    return getFoldedConstantInt(def->getOperand(0), depth + 1);
-  return std::nullopt;
+  if (name != "arith.index_cast" && name != "arith.index_castui" &&
+      name != "arith.extsi" && name != "arith.extui" &&
+      name != "arith.trunci")
+    return std::nullopt;
+  auto operand = getFoldedConstantAPInt(def->getOperand(0), depth + 1);
+  auto width = getIntegerWidth(value.getType());
+  if (!operand || !width)
+    return std::nullopt;
+  if (name == "arith.trunci")
+    return operand->trunc(*width);
+  if (name == "arith.extsi" || name == "arith.index_cast")
+    return operand->sextOrTrunc(*width);
+  return operand->zextOrTrunc(*width);
+}
+
+static std::optional<int64_t> getFoldedConstantInt(Value value,
+                                                   unsigned depth = 0) {
+  auto bits = getFoldedConstantAPInt(value, depth);
+  if (!bits)
+    return std::nullopt;
+  return bits->sextOrTrunc(64).getSExtValue();
 }
 
 /// Materialize a concrete GM memref for a base TensorView from the runtime
@@ -564,11 +596,34 @@ static Value emitPrefixSubview(OpBuilder &builder, Location loc, Value source,
 // HIVM address space. A null/absent attribute means the DSL did not specify a
 // space, so we default to UB (the Vector working buffer). Generic GPU spaces
 // are rejected: they never occur on the Ascend lowering path.
-static hivm::AddressSpace
+static std::optional<hivm::AddressSpace>
 resolveTileSpace(std::optional<tile::MemorySpace> space) {
   if (!space)
     return hivm::AddressSpace::UB;
-  return mapMemSpaceToHIVM(*space);
+  switch (*space) {
+  case tile::MemorySpace::GM:
+    return hivm::AddressSpace::GM;
+  case tile::MemorySpace::L1:
+    return hivm::AddressSpace::L1;
+  case tile::MemorySpace::L0A:
+    return hivm::AddressSpace::L0A;
+  case tile::MemorySpace::L0B:
+    return hivm::AddressSpace::L0B;
+  case tile::MemorySpace::L0C:
+    return hivm::AddressSpace::L0C;
+  case tile::MemorySpace::UB:
+    return hivm::AddressSpace::UB;
+  case tile::MemorySpace::BT:
+    return hivm::AddressSpace::BiasBUF;
+  case tile::MemorySpace::FB:
+    return hivm::AddressSpace::FixBUF;
+  case tile::MemorySpace::Global:
+  case tile::MemorySpace::Shared:
+  case tile::MemorySpace::Local:
+  case tile::MemorySpace::Register:
+    return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 // Build the constant used to fill a tile's out-of-bounds lanes according to the
@@ -753,10 +808,11 @@ static LogicalResult lowerViewLoad(tile::LoadOp op, PatternRewriter &rewriter) {
   Location loc = op.getLoc();
   // Only the GM -> UB DMA is lowered here; other on-chip spaces
   // (L1/L0A/L0B/L0C) are unsupported.
-  hivm::AddressSpace space = resolveTileSpace(op.getDstSpace());
-  if (space != hivm::AddressSpace::UB)
+  auto spaceOpt = resolveTileSpace(op.getDstSpace());
+  if (!spaceOpt || *spaceOpt != hivm::AddressSpace::UB)
     return rewriter.notifyMatchFailure(
         op, "TensorView load: dst_space other than UB is unsupported");
+  hivm::AddressSpace space = *spaceOpt;
 
   // Preflight the gather before mutating the IR: materialization and element
   // emitters must only run once every pattern precondition is known to hold.
@@ -821,10 +877,11 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   Location loc = op.getLoc();
   // Only the UB -> GM DMA is lowered here; other on-chip spaces
   // (L1/L0A/L0B/L0C) are unsupported.
-  hivm::AddressSpace srcSpace = resolveTileSpace(op.getSrcSpace());
-  if (srcSpace != hivm::AddressSpace::UB)
+  auto srcSpaceOpt = resolveTileSpace(op.getSrcSpace());
+  if (!srcSpaceOpt || *srcSpaceOpt != hivm::AddressSpace::UB)
     return rewriter.notifyMatchFailure(
         op, "TensorView store: src_space other than UB is unsupported");
+  hivm::AddressSpace srcSpace = *srcSpaceOpt;
 
   if (!info.sparseDims.empty()) {
     auto access = analyzeGatherScatterAccess(info, op.getIndices());
@@ -1213,11 +1270,6 @@ deriveFixpipeDmaMode(Value src, Value dst, tile::CopyOp op, MLIRContext *ctx) {
                    "shape; provide an explicit dma_mode");
     return failure();
   }
-  auto allStaticPositive = [](ArrayRef<int64_t> shape) {
-    return llvm::none_of(shape, [](int64_t dim) {
-      return ShapedType::isDynamic(dim) || dim <= 0;
-    });
-  };
   if (dstShape->size() == 4)
     return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2NZ);
   if (dstShape->size() != 2) {
@@ -1345,13 +1397,110 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
       return op.emitOpError("tile.copy endpoints must be local buffers, a base "
                             "tensor_view, or legacy pointers");
 
+    Location loc = op.getLoc();
+    MLIRContext *ctx = op.getContext();
+
+    const bool gmToUB = *srcSpace == hivm::AddressSpace::GM &&
+                        *dstSpace == hivm::AddressSpace::UB;
+    const bool l1ToL0 = *srcSpace == hivm::AddressSpace::L1 &&
+                        (*dstSpace == hivm::AddressSpace::L0A ||
+                         *dstSpace == hivm::AddressSpace::L0B);
+    const bool l1ToBT = *srcSpace == hivm::AddressSpace::L1 &&
+                        *dstSpace == hivm::AddressSpace::BiasBUF;
+    const bool fixpipeRoute =
+        *srcSpace == hivm::AddressSpace::L0C &&
+        (*dstSpace == hivm::AddressSpace::GM ||
+         *dstSpace == hivm::AddressSpace::UB ||
+         *dstSpace == hivm::AddressSpace::L1);
+
+    auto hasStaticPositiveShape = [](std::optional<ArrayRef<int64_t>> shape) {
+      if (!shape || shape->empty())
+        return false;
+      return llvm::none_of(*shape, [](int64_t dim) {
+        return ShapedType::isDynamic(dim) || dim <= 0;
+      });
+    };
+
+    auto routeSupported = [&]() {
+      if (*srcSpace == hivm::AddressSpace::GM)
+        return *dstSpace == hivm::AddressSpace::UB ||
+               *dstSpace == hivm::AddressSpace::L1;
+      if (*dstSpace == hivm::AddressSpace::GM)
+        return *srcSpace == hivm::AddressSpace::UB ||
+               *srcSpace == hivm::AddressSpace::L0C;
+      if (*srcSpace == hivm::AddressSpace::UB)
+        return *dstSpace == hivm::AddressSpace::L1 ||
+               *dstSpace == hivm::AddressSpace::UB;
+      if (*srcSpace == hivm::AddressSpace::L1)
+        return *dstSpace == hivm::AddressSpace::UB || l1ToL0 ||
+               *dstSpace == hivm::AddressSpace::BiasBUF;
+      if (*srcSpace == hivm::AddressSpace::L0C)
+        return *dstSpace == hivm::AddressSpace::UB ||
+               *dstSpace == hivm::AddressSpace::L1;
+      return false;
+    };
+    if (!routeSupported())
+      return op.emitOpError("unsupported DMA copy route");
+
+    if (gmToUB) {
+      if (auto policyAttr = op.getCachePolicyAttr();
+          policyAttr &&
+          policyAttr.getValue() == tile::L2CachePolicy::NoAllocate)
+        return op.emitOpError(
+            "cache_policy=no_allocate is not supported on GM->UB");
+    }
+
+    int64_t btN = 0;
+    if (l1ToBT) {
+      if (auto biasAttr = op.getBiasLenAttr()) {
+        btN = biasAttr.getInt();
+      } else if (auto shape = getEndpointShape(src); shape && !shape->empty()) {
+        btN = shape->back();
+      }
+      if (btN <= 0)
+        return op.emitOpError("L1->BT requires a static positive bias_len");
+    }
+
+    if (l1ToL0) {
+      auto srcShape = getEndpointShape(src);
+      auto dstShape = getEndpointShape(dst);
+      auto isL12L0Shape = [&](std::optional<ArrayRef<int64_t>> shape) {
+        return shape && (shape->size() == 2 || shape->size() == 4) &&
+               hasStaticPositiveShape(shape);
+      };
+      if (!isL12L0Shape(srcShape) || !isL12L0Shape(dstShape))
+        return op.emitOpError(
+            "L1->L0A/B requires static positive rank-2 or rank-4 source and "
+            "destination shapes");
+    }
+
+    hivm::FixpipeDMAModeAttr fixpipeDmaMode;
+    if (fixpipeRoute) {
+      auto srcShape = getEndpointShape(src);
+      bool validL0C = srcShape && hasStaticPositiveShape(srcShape) &&
+                      (srcShape->size() == 2 ||
+                       (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
+                        (*srcShape)[3] == 16));
+      if (!validL0C)
+        return op.emitOpError(
+            "L0C fixpipe source must have a static positive rank-2 shape or "
+            "a rank-4 fractal shape ending in 16x16");
+      auto fp = op.getFixpipeAttr();
+      if (fp && fp.getDmaMode()) {
+        fixpipeDmaMode = mapDmaMode(fp.getDmaMode().getValue(), ctx);
+      } else {
+        auto derived = deriveFixpipeDmaMode(src, dst, op, ctx);
+        if (failed(derived))
+          return failure();
+        fixpipeDmaMode = *derived;
+      }
+    }
+
     Value srcMem = materializeDmaEndpoint(src, rewriter);
     Value dstMem = materializeDmaEndpoint(dst, rewriter);
     if (!srcMem || !dstMem)
       return op.emitOpError("tile.copy endpoints could not be materialized "
                             "as memrefs");
-    Location loc = op.getLoc();
-    MLIRContext *ctx = op.getContext();
 
     auto finish = [&]() -> LogicalResult {
       rewriter.eraseOp(op);
@@ -1359,13 +1508,18 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
     };
 
     // GM -> UB: hivm.load with optional eviction policy.
-    if (*srcSpace == hivm::AddressSpace::GM &&
-        *dstSpace == hivm::AddressSpace::UB) {
+    if (gmToUB) {
+      if (auto policyAttr = op.getCachePolicyAttr();
+          policyAttr &&
+          policyAttr.getValue() == tile::L2CachePolicy::NoAllocate)
+        return op.emitOpError(
+            "cache_policy=no_allocate is not supported on GM->UB");
       auto load = rewriter.create<hivm::LoadOp>(loc, TypeRange{}, srcMem,
                                                 dstMem);
       if (auto policyAttr = op.getCachePolicyAttr()) {
         switch (policyAttr.getValue()) {
         case tile::L2CachePolicy::Default:
+        case tile::L2CachePolicy::NoAllocate:
           break;
         case tile::L2CachePolicy::EvictFirst:
           load->setAttr("eviction_policy", hivm::EvictionPolicyAttr::get(
@@ -1375,9 +1529,6 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
           load->setAttr("eviction_policy", hivm::EvictionPolicyAttr::get(
                                                ctx, hivm::EvictionPolicy::EvictLast));
           break;
-        case tile::L2CachePolicy::NoAllocate:
-          return op.emitOpError(
-              "cache_policy=no_allocate is not supported on GM->UB");
         }
       }
       return finish();
@@ -1444,58 +1595,24 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
     }
 
     // L1 -> L0A / L0B: hivm.l12l0.
-    if (*srcSpace == hivm::AddressSpace::L1 &&
-        (*dstSpace == hivm::AddressSpace::L0A ||
-         *dstSpace == hivm::AddressSpace::L0B)) {
-      auto isL12L0Shape = [](MemRefType type) {
-        if (!type || !type.hasStaticShape() ||
-            (type.getRank() != 2 && type.getRank() != 4))
-          return false;
-        return llvm::all_of(type.getShape(),
-                            [](int64_t dim) { return dim > 0; });
-      };
-      auto srcTy = dyn_cast<MemRefType>(srcMem.getType());
-      auto dstTy = dyn_cast<MemRefType>(dstMem.getType());
-      if (!isL12L0Shape(srcTy) || !isL12L0Shape(dstTy))
-        return op.emitOpError("L1->L0A/B requires static positive rank-2 or "
-                              "rank-4 source and destination memrefs");
+    if (l1ToL0) {
       bool transposed = static_cast<bool>(op.getTransposeAttr());
       rewriter.create<hivm::L12L0Op>(loc, srcMem, dstMem, transposed);
       return finish();
     }
 
     // L1 -> BT: hivm.l12bt with static n.
-    if (*srcSpace == hivm::AddressSpace::L1 &&
-        *dstSpace == hivm::AddressSpace::BiasBUF) {
-      int64_t n = 0;
-      if (auto biasAttr = op.getBiasLenAttr()) {
-        n = biasAttr.getInt();
-      } else if (auto shape = getEndpointShape(src); shape && !shape->empty()) {
-        n = shape->back();
-      }
-      if (n <= 0)
-        return op.emitOpError("L1->BT requires a static positive bias_len");
+    if (l1ToBT) {
       Value nValue =
-          rewriter.create<arith::ConstantIndexOp>(loc, static_cast<int64_t>(n));
+          rewriter.create<arith::ConstantIndexOp>(loc, btN);
       rewriter.create<hivm::L12BTOp>(loc, Type(), srcMem, dstMem, nValue);
       return finish();
     }
 
     // L0C -> GM / UB / L1: hivm.fixpipe.
-    if (*srcSpace == hivm::AddressSpace::L0C &&
-        (*dstSpace == hivm::AddressSpace::GM ||
-         *dstSpace == hivm::AddressSpace::UB ||
-         *dstSpace == hivm::AddressSpace::L1)) {
+    if (fixpipeRoute) {
       auto fp = op.getFixpipeAttr();
-      hivm::FixpipeDMAModeAttr dmaMode;
-      if (fp && fp.getDmaMode()) {
-        dmaMode = mapDmaMode(fp.getDmaMode().getValue(), ctx);
-      } else {
-        auto derived = deriveFixpipeDmaMode(src, dst, op, ctx);
-        if (failed(derived))
-          return failure();
-        dmaMode = *derived;
-      }
+      hivm::FixpipeDMAModeAttr dmaMode = fixpipeDmaMode;
 
       Value quantScale = op.getQuantScale();
       hivm::FixpipePreQuantModeAttr preQuant;

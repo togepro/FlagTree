@@ -369,3 +369,35 @@ def test_tensor_view_mangle_includes_static_geometry():
     assert a.mangle() == d.mangle()
     assert a.mangle() != b.mangle()
     assert a.mangle() != c.mangle()
+
+
+@triton.jit
+def k_bad_tile_load_space(src):
+    view = tle.make_partition_view(src, shape=[64], strides=[1], tile=[16])
+    val = tle.tile_load(view, index=(0,), dst_space=tle.dsa.ascend.L1)
+    tle.tile_store(tle.make_partition_view(src, shape=[64], strides=[1], tile=[16]), value=val, index=(0,))
+
+
+@triton.jit
+def k_bad_tile_store_space(src, dst):
+    src_v = tle.make_partition_view(src, shape=[64], strides=[1], tile=[16])
+    dst_v = tle.make_partition_view(dst, shape=[64], strides=[1], tile=[16])
+    val = tle.tile_load(src_v, index=(0,))
+    tle.tile_store(dst_v, value=val, index=(0,), src_space=tle.dsa.ascend.L1)
+
+
+@triton.jit
+def k_bad_dense_tensor_index(src, idx_ptr):
+    idx = tl.load(idx_ptr + tl.arange(0, 16))
+    view = tle.make_partition_view(src, shape=[64], strides=[1], tile=[16])
+    tle.tile_load(view, index=(idx,))
+
+
+@pytest.mark.parametrize("kernel, signature, message", [
+    (k_bad_tile_load_space, {"src": "*fp32"}, "dst_space must be UB or None"),
+    (k_bad_tile_store_space, {"src": "*fp32", "dst": "*fp32"}, "src_space must be UB or None"),
+    (k_bad_dense_tensor_index, {"src": "*fp32", "idx_ptr": "*i32"}, "Dense index for dimension 0 must be scalar"),
+])
+def test_tile_load_store_contracts(kernel, signature, message):
+    with pytest.raises(Exception, match=message):
+        compile_to_ttir(kernel, signature)

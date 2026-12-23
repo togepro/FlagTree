@@ -529,7 +529,12 @@ def _prepare_tv_indices(view, index, builder):
     assert len(idx) == rank, f"Expected {rank} entries in `index`, got {len(idx)}"
     sparse_dims = getattr(view.type, "sparse_dims", ())
     for dim, entry in enumerate(idx):
+        entry = _unwrap_outer_constexpr(entry)
         if dim not in sparse_dims:
+            if isinstance(entry, tl.tensor) and len(entry.shape) != 0:
+                raise ValueError(
+                    f"Dense index for dimension {dim} must be scalar, got "
+                    f"tensor shape {entry.shape}")
             continue
         entry = tl._unwrap_if_constexpr(entry)
         if not isinstance(entry, tl.tensor):
@@ -548,14 +553,27 @@ def _prepare_tv_indices(view, index, builder):
 
 
 def _space_to_ir_attr(space, builder):
+    space = _unwrap_outer_constexpr(space)
     if space is None:
         get_null = getattr(builder, "dsa_get_null_attr", None)
         return get_null() if get_null is not None else None
     return space.to_ir(builder)
 
 
+def _require_ub_space(space, arg_name):
+    space = _unwrap_outer_constexpr(space)
+    if space is None:
+        return
+    real = getattr(space, "real_address_space", None)
+    name = getattr(real, "name", None) or getattr(space, "name", None)
+    normalized = str(name).lower() if name else str(space).lower()
+    if normalized != "ub":
+        raise ValueError(f"{arg_name} must be UB or None, got {space}")
+
+
 def tile_load(src, index, dst_space, builder):
     assert index is not None, "`index` is required"
+    _require_ub_space(dst_space, "dst_space")
     index_handles, tile = _prepare_tv_indices(src, index, builder)
     result_ty = tl.block_type(src.dtype, tile)
     space_attr = _space_to_ir_attr(dst_space, builder)
@@ -566,6 +584,7 @@ def tile_load(src, index, dst_space, builder):
 def tile_store(src, dst, value, index, builder, src_space=None):
     assert value is not None, "`value` is required"
     assert index is not None, "`index` is required"
+    _require_ub_space(src_space, "src_space")
     index_handles, _ = _prepare_tv_indices(src, index, builder)
     space_attr = _space_to_ir_attr(src_space, builder)
     builder.create_tile_store(value.handle, src.handle, index_handles, space_attr)

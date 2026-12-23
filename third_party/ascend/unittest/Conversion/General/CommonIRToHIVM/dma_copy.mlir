@@ -135,3 +135,25 @@ func.func @l0c_l1(%a: !tile.buf<[1, 1, 16, 16], f32, l0c>, %b: !tile.buf<[1, 1, 
 // CHECK: hivm.hir.fixpipe
 // CHECK-SAME: c0_pad_en = false
 // CHECK-SAME: channel_split = true
+
+
+// -----
+
+func.func @l0c_ub_quant_scale_derived_without_fixpipe(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], f16, ub>, %q: f32) {
+  tile.copy %a -> %b quant_scale(%q : f32)
+    : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], f16, ub>
+  return
+}
+// CHECK-LABEL: func.func @l0c_ub_quant_scale_derived_without_fixpipe
+// CHECK: hivm.hir.fixpipe
+// CHECK-SAME: pre_quant = #hivm.fixpipe_pre_quant_mode<QF322F16_PRE>
+// CHECK-SAME: quant_scale = %{{.*}} : f32
+
+// -----
+
+func.func @gm_l1_nd2nz_rank4_f32(%v: !tv.tensor_view<16x32xf32, strides=[32, 1]>, %l1: !tile.buf<[2, 2, 16, 8], f32, l1>) {
+  tile.copy %v -> %l1 : !tv.tensor_view<16x32xf32, strides=[32, 1]>, !tile.buf<[2, 2, 16, 8], f32, l1>
+  return
+}
+// CHECK-LABEL: func.func @gm_l1_nd2nz_rank4_f32
+// CHECK: hivm.hir.nd2nz
