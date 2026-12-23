@@ -401,3 +401,44 @@ func.func @partition_dim_map_duplicate(%src: !tt.ptr<f32>) {
   %view = tv.make_partition_view %base : !tv.tensor_view<?x?xf32, strides=[?, ?]> -> !tv.tensor_view<?x?xf32, strides=[?, ?], #tv.partition_view<tile = [16, 16], dim_map = [0, 0], padding_value = zero>>
   return
 }
+
+
+// -----
+
+func.func @l1_l0_rank4_mul_overflow(%a: !tile.buf<[2305843009213693952, 16, 16, 16], f16, l1>, %b: !tile.buf<[2305843009213693952, 16, 16, 16], f16, l0a>) {
+  // expected-error@+1 {{L1->L0A/B K and M/N extents overflow int64_t}}
+  tile.copy %a -> %b : !tile.buf<[2305843009213693952, 16, 16, 16], f16, l1>, !tile.buf<[2305843009213693952, 16, 16, 16], f16, l0a>
+  return
+}
+
+// -----
+
+func.func @gm_l1_view_size_mismatch(%src: !tt.ptr<f32>, %l1: !tile.buf<[16, 32], f32, l1>) {
+  %c128 = arith.constant 128 : index
+  %c32 = arith.constant 32 : index
+  %c1 = arith.constant 1 : index
+  %v = tv.make_tensor_view %src, sizes = [%c128, %c32], strides = [%c32, %c1] : !tt.ptr<f32> -> !tv.tensor_view<?x?xf32, strides=[?, ?]>
+  // expected-error@+1 {{GM->L1 nd2nz requires a matching rank-2 logical destination or a rank-4 fractal destination with inner shape 16xC0 for the element type}}
+  tile.copy %v -> %l1 : !tv.tensor_view<?x?xf32, strides=[?, ?]>, !tile.buf<[16, 32], f32, l1>
+  return
+}
+
+// -----
+
+func.func @l0c_gm_view_size_mismatch(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %dst: !tt.ptr<f32>) {
+  %c8 = arith.constant 8 : index
+  %c32 = arith.constant 32 : index
+  %c1 = arith.constant 1 : index
+  %v = tv.make_tensor_view %dst, sizes = [%c8, %c32], strides = [%c32, %c1] : !tt.ptr<f32> -> !tv.tensor_view<?x?xf32, strides=[?, ?]>
+  // expected-error@+1 {{fixpipe dma_mode destination shape does not match its rank-2 layout}}
+  tile.copy %a -> %v {fixpipe = #tile.fixpipe<dma_mode = nz2nd>} : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tv.tensor_view<?x?xf32, strides=[?, ?]>
+  return
+}
+
+// -----
+
+func.func @i32_ui8_no_quant(%a: !tile.buf<[2, 1, 16, 16], i32, l0c>, %b: !tile.buf<[16, 32], ui8, ub>) {
+  // expected-error@+1 {{fixpipe pre_quant mode is incompatible with source and destination element types}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd, pre_quant = no_quant>} : !tile.buf<[2, 1, 16, 16], i32, l0c>, !tile.buf<[16, 32], ui8, ub>
+  return
+}

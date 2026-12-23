@@ -608,8 +608,11 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
   通过共享的 TensorView 指针合法化（`commonir-tv-ptr-legalize`）处理；其运行期 sizes/strides
   用 `memref.reinterpret_cast` 物化为具体 GM memref，随后清理已死的 `tv.make_*_view` op。
   encoded 视图会被明确拒绝，而不是当作 dense GM 视图处理。
-* dense/payload DMA lowering 对空传输使用 `scf.if`（所有有效长度为正）保护，并对负 block
-  index 做边界检查，使越界 tile 走 padding/skip，而不是发出负偏移或零长度 HIVM DMA。
+* dense/payload DMA lowering 对空传输使用 `scf.if`（所有有效长度为正）保护，并把每个维度
+  裁剪到与 `[0, extent)` 的交集、携带逐维 tile 偏移，使负起点 strided view 保留其界内后缀，
+  空 tile 走 padding/skip，而不是发出负偏移或零长度 HIVM DMA。
+* `CommonIRToHIVM` 对残留的 view-backed load/store、tile.copy（或通用非 on-chip buffer 操作）
+  直接诊断并使 pass 失败，避免后续阶段 abort。
 * 给 `mapMemSpaceToHIVM` 补上 `BT`/`FB`（`BiasBUF`/`FixBUF`），并在 `ascend_ir.cc` /
   `tle_ir.cc` 暴露；v1 不通过 `tile.alloc` 分配 GM/BT/FB（BT/FB 分配 lowering 未验证；
   测试可用显式 buffer 参数/视图）。

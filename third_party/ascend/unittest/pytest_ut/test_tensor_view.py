@@ -445,3 +445,42 @@ def k_bad_sparse_index_dtype(src, idx_ptr):
 def test_tile_view_payload_index_validation(kernel, signature, message):
     with pytest.raises(Exception, match=message):
         compile_to_ttir(kernel, signature)
+
+
+@triton.jit
+def k_negative_strided_store(src, dst):
+    src_v = tle.make_partition_view(src, shape=[64], strides=[1], tile=[16])
+    dst_v = tle.make_strided_view(dst, shape=[64], strides=[1], tile=[16],
+                                  traversal_strides=[8])
+    val = tle.tile_load(src_v, index=(0,))
+    tle.tile_store(dst_v, value=val, index=(-1,))
+
+
+def test_negative_strided_store_keeps_intersection():
+    mlir = lower_to_hivm(k_negative_strided_store, {"src": "*fp32", "dst": "*fp32"})
+    assert "hivm.hir.store" in mlir
+    assert "scf.if %false" not in mlir
+
+
+@triton.jit
+def k_dynamic_shape_copy(src):
+    vals = tl.load(src + tl.arange(0, 64))
+    b1 = tle.dsa.to_buffer(vals)
+    b2 = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(b1, b2)
+
+
+def test_copy_default_space_buffer():
+    mlir = lower_to_hivm(k_dynamic_shape_copy, {"src": "*fp32"})
+    assert "hivm.hir.copy" in mlir
+
+
+def test_dynamic_shape_preserves_static_dimensions():
+    from triton.experimental.tle.language.tile import tensor_view as tv
+    from triton.experimental.tle.language.dsa.ascend.types import buffer, buffer_type
+    from triton.experimental.tle.language.dsa.ascend.dma import normalize_copy_params
+
+    view = tv(None, tl.float32, 2, shape=(None, 32), strides=(32, 1))
+    ub = buffer(None, buffer_type(tl.float32, [64, 16], space=None))
+    with pytest.raises(ValueError, match="requires matching source and destination shapes"):
+        normalize_copy_params(view, ub, None)

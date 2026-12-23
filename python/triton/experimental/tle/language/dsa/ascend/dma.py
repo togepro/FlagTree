@@ -116,7 +116,7 @@ def _space_name(value: Any) -> Optional[str]:
         return None
     space = value.space
     if space is None:
-        return None
+        return "ub"
     if hasattr(space, "real_address_space"):
         real = space.real_address_space
         name = getattr(real, "name", None)
@@ -136,7 +136,14 @@ def _shape_of(value: Any):
     if shape is None:
         return None
     try:
-        return [int(_unwrap_if_constexpr(s)) for s in shape]
+        resolved = []
+        for entry in shape:
+            entry = _unwrap_if_constexpr(entry)
+            resolved.append(
+                int(entry)
+                if isinstance(entry, int) and not isinstance(entry, bool)
+                else None)
+        return resolved
     except Exception:
         return None
 
@@ -453,6 +460,8 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
             mn, k = dst_shape[0], dst_shape[1]
         else:
             mn, k = dst_shape[1], dst_shape[0]
+        if k > 2**63 - 1 or mn > 2**63 - 1:
+            raise ValueError("L1->L0A/B K and M/N extents overflow 64-bit")
         if k % 16 != 0 or mn % 16 != 0:
             raise ValueError("L1->L0A/B K and M/N must be multiples of 16")
     if route == ("l1", "bt"):

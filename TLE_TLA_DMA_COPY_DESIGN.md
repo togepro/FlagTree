@@ -664,8 +664,11 @@ Pointers / lowered operands:
   memref with `memref.reinterpret_cast`, then dead `tv.make_*_view` ops are erased. Encoded
   views are rejected rather than treated as dense GM views.
 * Dense/payload DMA lowering guards zero-length transfers (`scf.if` over positive valid
-  lengths) and bounds-checks negative block indices so out-of-range tiles pad/skip instead
-  of issuing negative-offset or zero-length HIVM DMA.
+  lengths) and clips each dimension to the intersection with `[0, extent)`, carrying
+  per-dimension tile offsets so negative-origin strided views retain their in-bounds suffix
+  and empty tiles pad/skip instead of issuing negative-offset or zero-length HIVM DMA.
+* `CommonIRToHIVM` diagnoses/signals pass failure for residual view-backed load/store and
+  tile.copy ops (or generic non-on-chip buffer operations) rather than aborting later.
 * Extend `mapMemSpaceToHIVM` for `BT`/`FB` (`BiasBUF`/`FixBUF`) and expose them in
   `ascend_ir.cc` / `tle_ir.cc`; do not allocate GM/BT/FB via `tile.alloc` in v1 (BT/FB
   allocation lowering unverified; tests may use typed buffer arguments/views).

@@ -75,6 +75,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/LogicalResult.h"
+#include <limits>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -164,6 +165,13 @@ static MemRefType convertTensorToMemRef(tile::TensorType tensorTy) {
   return MemRefType::get(
       llvm::SmallVector<int64_t>(shape), elemTy, MemRefLayoutAttrInterface{},
       hivm::AddressSpaceAttr::get(ctx, mapMemSpaceToHIVM(space)));
+}
+
+static bool isSupportedHIVMBufferSpace(tile::MemorySpace space) {
+  return space != tile::MemorySpace::Global &&
+         space != tile::MemorySpace::Shared &&
+         space != tile::MemorySpace::Local &&
+         space != tile::MemorySpace::Register;
 }
 
 /// Get the underlying memref value, converting tile/builtin tensor types to
@@ -523,7 +531,8 @@ static bool materializeViewBase(TensorViewAccessInfo &info,
 static Value emitViewGeometry(OpBuilder &builder, Location loc,
                               const TensorViewAccessInfo &info,
                               ValueRange indices,
-                              SmallVectorImpl<Value> *validLengths) {
+                              SmallVectorImpl<Value> *validLengths,
+                              SmallVectorImpl<Value> *tileStarts = nullptr) {
   Value offset;
   for (unsigned viewDim = 0; viewDim < info.rank(); ++viewDim) {
     unsigned baseDim = static_cast<unsigned>(info.dimMap[viewDim]);
@@ -532,22 +541,32 @@ static Value emitViewGeometry(OpBuilder &builder, Location loc,
         builder.create<arith::ConstantIndexOp>(loc, info.traversal[viewDim]);
     Value logical = builder.create<arith::MulIOp>(loc, index, step);
 
-    if (validLengths) {
-      Value tileSize =
-          builder.create<arith::ConstantIndexOp>(loc, info.tile[viewDim]);
-      Value extent = asIndexValue(builder, loc, info.shape[baseDim]);
-      Value remaining = builder.create<arith::SubIOp>(loc, extent, logical);
-      Value length = builder.create<arith::MinSIOp>(loc, remaining, tileSize);
-      Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-      Value clamped = builder.create<arith::MaxSIOp>(loc, length, zero);
-      Value nonNegative = builder.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::sge, index, zero);
-      validLengths->push_back(builder.create<arith::SelectOp>(
-          loc, nonNegative, clamped, zero));
+    Value tileSize =
+        builder.create<arith::ConstantIndexOp>(loc, info.tile[viewDim]);
+    Value extent = asIndexValue(builder, loc, info.shape[baseDim]);
+    Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+    // Intersect [logical, logical + tile) with [0, extent). A negative block
+    // index still overlaps when traversal < tile, so compute the true start
+    // and length rather than dropping the whole tile.
+    Value nonNegativeOrigin = builder.create<arith::MaxSIOp>(loc, logical, zero);
+    Value start =
+        builder.create<arith::MinSIOp>(loc, nonNegativeOrigin, extent);
+    Value originEnd = builder.create<arith::AddIOp>(loc, logical, tileSize);
+    Value end = builder.create<arith::MinSIOp>(loc, originEnd, extent);
+    Value remaining = builder.create<arith::SubIOp>(loc, end, start);
+    Value length = builder.create<arith::MaxSIOp>(loc, remaining, zero);
+
+    if (validLengths)
+      validLengths->push_back(length);
+    if (tileStarts) {
+      Value relative = builder.create<arith::SubIOp>(loc, start, logical);
+      Value nonNegative = builder.create<arith::MaxSIOp>(loc, relative, zero);
+      tileStarts->push_back(
+          builder.create<arith::MinSIOp>(loc, nonNegative, tileSize));
     }
 
     Value stride = asIndexValue(builder, loc, info.strides[baseDim]);
-    Value physical = builder.create<arith::MulIOp>(loc, logical, stride);
+    Value physical = builder.create<arith::MulIOp>(loc, start, stride);
     offset = offset ? builder.create<arith::AddIOp>(loc, offset, physical)
                     : physical;
   }
@@ -591,6 +610,20 @@ static Value emitPrefixSubview(OpBuilder &builder, Location loc, Value source,
   SmallVector<OpFoldResult> strides;
   for (Value length : validLengths) {
     offsets.push_back(builder.getIndexAttr(0));
+    sizes.push_back(OpFoldResult(length));
+    strides.push_back(builder.getIndexAttr(1));
+  }
+  return builder.create<memref::SubViewOp>(loc, source, offsets, sizes,
+                                           strides);
+}
+
+static Value emitTileSubview(OpBuilder &builder, Location loc, Value source,
+                             ValueRange tileStarts, ValueRange validLengths) {
+  SmallVector<OpFoldResult> offsets;
+  SmallVector<OpFoldResult> sizes;
+  SmallVector<OpFoldResult> strides;
+  for (auto [start, length] : llvm::zip(tileStarts, validLengths)) {
+    offsets.push_back(OpFoldResult(start));
     sizes.push_back(OpFoldResult(length));
     strides.push_back(builder.getIndexAttr(1));
   }
@@ -719,6 +752,7 @@ static Value emitDenseTileLoad(OpBuilder &b, Location loc,
                                const TensorViewAccessInfo &info,
                                ValueRange indices, Value offset,
                                ValueRange validLengths,
+                               ValueRange tileStarts,
                                hivm::AddressSpace dstSpace,
                                RankedTensorType resultTy, Value pad) {
   Value ub = b.create<memref::AllocOp>(
@@ -752,9 +786,9 @@ static Value emitDenseTileLoad(OpBuilder &b, Location loc,
               inner.create<hivm::VBrcOp>(innerLoc, TypeRange{}, pad, ub);
               Value gmPrefix =
                   emitPrefixSubview(inner, innerLoc, gm, validLengths);
-              Value ubPrefix =
-                  emitPrefixSubview(inner, innerLoc, ub, validLengths);
-              inner.create<memref::CopyOp>(innerLoc, gmPrefix, ubPrefix);
+              Value ubSlice = emitTileSubview(inner, innerLoc, ub,
+                                              tileStarts, validLengths);
+              inner.create<memref::CopyOp>(innerLoc, gmPrefix, ubSlice);
               inner.create<scf::YieldOp>(innerLoc);
             },
             [&](OpBuilder &inner, Location innerLoc) {
@@ -839,11 +873,12 @@ static LogicalResult lowerViewLoad(tile::LoadOp op, PatternRewriter &rewriter) {
   // PartitionView/StridedView
   if (!info.isSparse()) {
     SmallVector<Value> validLengths;
-    Value offset =
-        emitViewGeometry(rewriter, loc, info, op.getIndices(), &validLengths);
+    SmallVector<Value> tileStarts;
+    Value offset = emitViewGeometry(rewriter, loc, info, op.getIndices(),
+                                    &validLengths, &tileStarts);
     Value tensor =
         emitDenseTileLoad(rewriter, loc, info, op.getIndices(), offset,
-                          validLengths, space, resultTy, pad);
+                          validLengths, tileStarts, space, resultTy, pad);
     rewriter.replaceOp(op, tensor);
     return success();
   }
@@ -911,8 +946,9 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   if (!materializeViewBase(info, rewriter))
     return rewriter.notifyMatchFailure(op, "unsupported TensorView base");
   SmallVector<Value> validLengths;
-  Value offset =
-      emitViewGeometry(rewriter, loc, info, op.getIndices(), &validLengths);
+  SmallVector<Value> tileStarts;
+  Value offset = emitViewGeometry(rewriter, loc, info, op.getIndices(),
+                                  &validLengths, &tileStarts);
   Value ub = rewriter.create<memref::AllocOp>(
       loc, makeSpaceMemref(rewriter.getContext(), info.tile, info.elementType,
                            srcSpace));
@@ -930,8 +966,8 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
         Value gm = emitViewGmTile(nested, nestedLoc, info, offset);
         Value gmSub =
             emitPrefixSubview(nested, nestedLoc, gm, validLengths);
-        Value ubSub =
-            emitPrefixSubview(nested, nestedLoc, ub, validLengths);
+        Value ubSub = emitTileSubview(nested, nestedLoc, ub, tileStarts,
+                                      validLengths);
         nested.create<hivm::StoreOp>(nestedLoc, TypeRange{}, ubSub, gmSub);
         nested.create<scf::YieldOp>(nestedLoc);
       });
@@ -1012,6 +1048,8 @@ struct TileAllocToMemRef : OpRewritePattern<tile::AllocOp> {
   LogicalResult matchAndRewrite(tile::AllocOp op,
                                 PatternRewriter &rewriter) const final {
     auto bufTy = op.getResult().getType();
+    if (!isSupportedHIVMBufferSpace(bufTy.getMemorySpace()))
+      return failure();
     rewriter.replaceOpWithNewOp<memref::AllocOp>(op, convertBufToMemRef(bufTy));
     return success();
   }
@@ -1154,12 +1192,33 @@ static std::optional<Type> getEndpointElementType(Value value) {
   return std::nullopt;
 }
 
+static std::optional<int64_t> checkedMulInt64(int64_t a, int64_t b) {
+  __int128 product = static_cast<__int128>(a) * b;
+  if (product < 0 || product > std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  return static_cast<int64_t>(product);
+}
+
 static std::optional<SmallVector<int64_t>> getEndpointShape(Value value) {
   Type ty = value.getType();
   if (auto buf = dyn_cast<tile::BufType>(ty))
     return SmallVector<int64_t>(buf.getShape().begin(), buf.getShape().end());
-  if (auto view = dyn_cast<tv::TensorViewType>(ty))
-    return SmallVector<int64_t>(view.getShape().begin(), view.getShape().end());
+  if (auto view = dyn_cast<tv::TensorViewType>(ty)) {
+    SmallVector<int64_t> shape(view.getShape().begin(),
+                               view.getShape().end());
+    if (auto makeView = value.getDefiningOp<tv::MakeTensorViewOp>()) {
+      auto sizes = makeView.getSizes();
+      if (sizes.size() == shape.size()) {
+        for (unsigned d = 0; d < shape.size(); ++d) {
+          if (!ShapedType::isDynamic(shape[d]))
+            continue;
+          if (auto constant = getFoldedConstantInt(sizes[d]))
+            shape[d] = *constant;
+        }
+      }
+    }
+    return shape;
+  }
   if (auto memref = dyn_cast<MemRefType>(ty))
     return SmallVector<int64_t>(memref.getShape().begin(),
                                 memref.getShape().end());
@@ -1303,8 +1362,13 @@ deriveFixpipeDmaMode(Value src, Value dst, tile::CopyOp op, MLIRContext *ctx) {
     logical.assign(srcShape->begin(), srcShape->end());
   } else if (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
              (*srcShape)[3] == 16) {
-    logical = {(*srcShape)[1] * (*srcShape)[2],
-               (*srcShape)[0] * (*srcShape)[3]};
+    auto m = checkedMulInt64((*srcShape)[1], (*srcShape)[2]);
+    auto n = checkedMulInt64((*srcShape)[0], (*srcShape)[3]);
+    if (!m || !n) {
+      op.emitOpError("L0C fixpipe source logical shape overflows int64_t");
+      return failure();
+    }
+    logical = {*m, *n};
   } else {
     op.emitOpError("cannot derive fixpipe dma_mode because the L0C source "
                    "logical shape is unavailable; provide an explicit "
@@ -1352,7 +1416,7 @@ derivePreQuant(Value src, Value dst, bool hasQuantScale, MLIRContext *ctx) {
     if (srcElem->isF32() && dstElem->isBF16())
       return hivm::FixpipePreQuantModeAttr::get(
           ctx, hivm::FixpipePreQuantMode::F322BF16);
-    if (srcElem->isInteger(32) && dstElem->isInteger(8))
+    if (srcElem->isSignlessInteger(32) && dstElem->isSignlessInteger(8))
       return hivm::FixpipePreQuantModeAttr::get(
           ctx, hivm::FixpipePreQuantMode::S322I8);
   }
@@ -1372,6 +1436,14 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
                                 PatternRewriter &rewriter) const final {
     Value src = op.getOperand(0);
     Value dst = op.getOperand(1);
+
+    auto isUnsupportedGenericBuffer = [](Value value) {
+      auto bufTy = dyn_cast<tile::BufType>(value.getType());
+      return bufTy && !isSupportedHIVMBufferSpace(bufTy.getMemorySpace());
+    };
+    if (isUnsupportedGenericBuffer(src) ||
+        isUnsupportedGenericBuffer(dst))
+      return failure();
 
     auto isTypedEndpoint = [](Type type) {
       return isa<tile::BufType, tv::TensorViewType, MemRefType>(type);
@@ -1501,8 +1573,13 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
             "views");
       int64_t mn = 0, k = 0;
       if (dstShape->size() == 4) {
-        mn = (*dstShape)[1] * (*dstShape)[2];
-        k = (*dstShape)[0] * (*dstShape)[3];
+        auto mnOr = checkedMulInt64((*dstShape)[1], (*dstShape)[2]);
+        auto kOr = checkedMulInt64((*dstShape)[0], (*dstShape)[3]);
+        if (!mnOr || !kOr)
+          return op.emitOpError(
+              "L1->L0A/B K and M/N extents overflow int64_t");
+        mn = *mnOr;
+        k = *kOr;
       } else if (*dstSpace == hivm::AddressSpace::L0A) {
         mn = (*dstShape)[0];
         k = (*dstShape)[1];
@@ -2299,6 +2376,16 @@ void CommonIRToHIVMPass::runOnOperation() {
         store.emitOpError("failed to lower TensorView tile.store");
         residualViewAccess = true;
       }
+    } else if (auto copy = dyn_cast<tile::CopyOp>(op)) {
+      copy.emitOpError("failed to lower tile.copy");
+      residualViewAccess = true;
+    } else if (auto alloc = dyn_cast<tile::AllocOp>(op)) {
+      auto bufTy = alloc.getResult().getType();
+      if (!isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
+        alloc.emitOpError("failed to lower tile.alloc with non-on-chip memory "
+                          "space");
+        residualViewAccess = true;
+      }
     }
   });
   if (residualViewAccess)
@@ -2307,7 +2394,8 @@ void CommonIRToHIVMPass::runOnOperation() {
   // Step N: After all tile ops are lowered, convert !tile.buf types remaining
   // in tt.func signatures and tt.call ops (these arise when tile.alloc results
   // are passed across function boundaries).
-  module.walk([](triton::FuncOp funcOp) {
+  bool unsupportedGenericSignatureSpace = false;
+  module.walk([&](triton::FuncOp funcOp) {
     auto funcType = funcOp.getFunctionType();
     bool changed = false;
 
@@ -2315,6 +2403,12 @@ void CommonIRToHIVMPass::runOnOperation() {
     SmallVector<Type> newInputs;
     for (auto ty : funcType.getInputs()) {
       if (auto bufTy = dyn_cast<tile::BufType>(ty)) {
+        if (!isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
+          funcOp.emitError("cannot lower function signature with non-on-chip "
+                           "tile.buf memory space");
+          unsupportedGenericSignatureSpace = true;
+          return;
+        }
         newInputs.push_back(convertBufToMemRef(bufTy));
         changed = true;
       } else {
@@ -2326,6 +2420,12 @@ void CommonIRToHIVMPass::runOnOperation() {
     SmallVector<Type> newResults;
     for (auto ty : funcType.getResults()) {
       if (auto bufTy = dyn_cast<tile::BufType>(ty)) {
+        if (!isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
+          funcOp.emitError("cannot lower function signature with non-on-chip "
+                           "tile.buf memory space");
+          unsupportedGenericSignatureSpace = true;
+          return;
+        }
         newResults.push_back(convertBufToMemRef(bufTy));
         changed = true;
       } else {
@@ -2352,16 +2452,26 @@ void CommonIRToHIVMPass::runOnOperation() {
       }
     }
   });
+  if (unsupportedGenericSignatureSpace)
+    return signalPassFailure();
 
   // Update tt.call result types to match new function signatures.
-  module.walk([](triton::CallOp callOp) {
+  module.walk([&](triton::CallOp callOp) {
     for (unsigned i = 0; i < callOp->getNumResults(); ++i) {
       if (auto bufTy =
               dyn_cast<tile::BufType>(callOp->getResult(i).getType())) {
+        if (!isSupportedHIVMBufferSpace(bufTy.getMemorySpace())) {
+          callOp.emitError("cannot lower call result with non-on-chip tile.buf "
+                           "memory space");
+          unsupportedGenericSignatureSpace = true;
+          return;
+        }
         callOp->getResult(i).setType(convertBufToMemRef(bufTy));
       }
     }
   });
+  if (unsupportedGenericSignatureSpace)
+    return signalPassFailure();
 
   if (failed(mlir::triton::lowerTileSimdScopes(module)))
     return signalPassFailure();
