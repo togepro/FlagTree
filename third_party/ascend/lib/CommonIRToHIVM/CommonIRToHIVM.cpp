@@ -2287,6 +2287,23 @@ void CommonIRToHIVMPass::runOnOperation() {
   APPLY_REWRITE_PATTERN(TileGmOffsetToHIVM);
   eraseDeadTensorViewOps(module);
 
+  bool residualViewAccess = false;
+  module.walk([&](Operation *op) {
+    if (auto load = dyn_cast<tile::LoadOp>(op)) {
+      if (isa<tv::TensorViewType>(load.getSrc().getType())) {
+        load.emitOpError("failed to lower TensorView tile.load");
+        residualViewAccess = true;
+      }
+    } else if (auto store = dyn_cast<tile::StoreOp>(op)) {
+      if (isa<tv::TensorViewType>(store.getDst().getType())) {
+        store.emitOpError("failed to lower TensorView tile.store");
+        residualViewAccess = true;
+      }
+    }
+  });
+  if (residualViewAccess)
+    return signalPassFailure();
+
   // Step N: After all tile ops are lowered, convert !tile.buf types remaining
   // in tt.func signatures and tt.call ops (these arise when tile.alloc results
   // are passed across function boundaries).

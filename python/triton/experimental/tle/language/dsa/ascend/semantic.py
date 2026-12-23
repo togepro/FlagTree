@@ -537,10 +537,18 @@ def _prepare_tv_indices(view, index, builder):
                 raise ValueError(
                     f"Dense index for dimension {dim} must be scalar, got "
                     f"tensor shape {entry.shape}")
+            if isinstance(entry, tl.tensor) and not entry.dtype.is_int():
+                raise ValueError(
+                    f"Dense index for dimension {dim} must have integer element "
+                    f"type, got {entry.dtype}")
             continue
         entry = tl._unwrap_if_constexpr(entry)
         if not isinstance(entry, tl.tensor):
             raise ValueError(f"Expected a tensor index for sparse dimension {dim}")
+        if not entry.dtype.is_int():
+            raise ValueError(
+                f"Sparse index for dimension {dim} must have integer element "
+                f"type, got {entry.dtype}")
         shape = entry.shape
         if not isinstance(shape, (tl.tuple, tuple, list)) or len(shape) != 1:
             raise ValueError(
@@ -583,10 +591,26 @@ def tile_load(src, index, dst_space, builder):
     return tl.tensor(handle, result_ty)
 
 
+def _validate_tv_store_value(view, value):
+    if not isinstance(value, tl.tensor):
+        raise TypeError("tile.store value must be a tensor")
+    value_shape = tuple(tl._unwrap_shape(value.shape))
+    tile = tuple(view.tile)
+    if value_shape != tile:
+        raise ValueError(
+            f"tile.store value shape {list(value_shape)} does not match view "
+            f"tile shape {list(tile)}")
+    if value.dtype != view.dtype:
+        raise ValueError(
+            f"tile.store value dtype {value.dtype} does not match view dtype "
+            f"{view.dtype}")
+
+
 def tile_store(src, dst, value, index, builder, src_space=None):
     assert value is not None, "`value` is required"
     assert index is not None, "`index` is required"
     _require_ub_space(src_space, "src_space")
     index_handles, _ = _prepare_tv_indices(src, index, builder)
+    _validate_tv_store_value(src, value)
     space_attr = _space_to_ir_attr(src_space, builder)
     builder.create_tile_store(value.handle, src.handle, index_handles, space_attr)

@@ -353,3 +353,51 @@ func.func @gm_ub_make_tensor_view_column_major(%src: !tt.ptr<f32>, %b: !tile.buf
   tile.copy %base -> %b : !tv.tensor_view<?x?xf32, strides=[?, ?]>, !tile.buf<[16, 32], f32, ub>
   return
 }
+
+
+// -----
+
+func.func @tile_store_bad_value_shape(%v: !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, %value: tensor<32xf32>, %c0: index) {
+  // expected-error@+1 {{tile.store TensorView source shape must match the view tile shape}}
+  tile.store %value -> %v [%c0] : tensor<32xf32>, !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, index
+  return
+}
+
+// -----
+
+func.func @tile_load_bad_index_count(%v: !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, %c0: index) {
+  // expected-error@+1 {{tile.load expects 1 TensorView indices but got 2}}
+  %value = tile.load %v [%c0, %c0] : !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, index, index -> tensor<16xf32>
+  return
+}
+
+// -----
+
+func.func @tile_load_bad_result_shape(%v: !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, %c0: index) {
+  // expected-error@+1 {{tile.load TensorView result shape must match the view tile shape}}
+  %value = tile.load %v [%c0] : !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, index -> tensor<32xf32>
+  return
+}
+// -----
+
+func.func @make_tensor_view_static_metadata_mismatch(%src: !tt.ptr<f32>, %b: !tile.buf<[16, 32], f32, ub>) {
+  %c16 = arith.constant 16 : index
+  %c32 = arith.constant 32 : index
+  %s1 = arith.constant 1 : index
+  %s16 = arith.constant 16 : index
+  // expected-error@+1 {{result type stride #0 (32) does not match stride operand (1)}}
+  %v = tv.make_tensor_view %src, sizes = [%c16, %c32], strides = [%s1, %s16] : !tt.ptr<f32> -> !tv.tensor_view<16x32xf32, strides=[32, 1]>
+  tile.copy %v -> %b : !tv.tensor_view<16x32xf32, strides=[32, 1]>, !tile.buf<[16, 32], f32, ub>
+  return
+}
+
+// -----
+
+func.func @partition_dim_map_duplicate(%src: !tt.ptr<f32>) {
+  %c16 = arith.constant 16 : index
+  %c1 = arith.constant 1 : index
+  %base = tv.make_tensor_view %src, sizes = [%c16, %c16], strides = [%c16, %c1] : !tt.ptr<f32> -> !tv.tensor_view<?x?xf32, strides=[?, ?]>
+  // expected-error@+1 {{dim_map has duplicate entry 0}}
+  %view = tv.make_partition_view %base : !tv.tensor_view<?x?xf32, strides=[?, ?]> -> !tv.tensor_view<?x?xf32, strides=[?, ?], #tv.partition_view<tile = [16, 16], dim_map = [0, 0], padding_value = zero>>
+  return
+}

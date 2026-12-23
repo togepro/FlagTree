@@ -553,7 +553,10 @@ GM 用 base TensorView，BT/FB 暂用显式 buffer/view 参数，直到在 C310/
 TensorView 是共享的 GM 视图层：`tile.load` / `tile.store` 保留为返回 tensor 的
 GM↔local API（供 `tle.tile_load` / `tile_store` 使用 base/encoded `tensor_view` 和
 indices），DMA `tile.copy` 只消费 unencoded base 视图。TensorView 特性已 port 到 main；
-不要引入并行的 GM view 类型。
+不引入新的 GM 视图类型。verifier 会检查 load/store 的 payload shape/dtype 与 index
+数量/类型是否匹配 view tile，partition/strided 的 `dim_map` 是否为完整排列，
+`make_tensor_view` 的静态元数据是否与 size/stride 操作数一致；`CommonIRToHIVM` 若仍
+残留 view-backed `tile.load`/`tile.store` 会直接报错失败。
 
 v1 保持 `tile.load` / `tile.store` lowering 不变，仅与 `TileCopyToHIVM` 共享一个路由分类/
 分发 helper；不把它们改写为 `tile.copy`。`tile.load` GM→L1 走 nd2nz 路由和

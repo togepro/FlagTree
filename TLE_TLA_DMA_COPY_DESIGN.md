@@ -606,7 +606,11 @@ early gate where the compile options are visible at trace time (as the SIMD scop
 TensorView is the shared GM view layer: `tile.load` / `tile.store` remain the
 tensor-producing GM↔local API (used by `tle.tile_load` / `tile.store` with base/encoded
 `tensor_view` and indices), while DMA `tile.copy` consumes the unencoded base view. The
-TensorView feature is ported to main; do not introduce a parallel GM view type.
+TensorView feature is ported to main; do not introduce a parallel GM view type. Verifiers
+check that load/store payload shape/dtype and index count/kinds match the view tile,
+partition/strided `dim_map` is a full permutation, and static metadata on
+`make_tensor_view` agrees with its size/stride operands; `CommonIRToHIVM` fails if any
+view-backed `tile.load`/`tile.store` remains unlowered.
 
 In v1, keep `tile.load` / `tile.store` lowering unchanged and share only a
 route-classification/dispatch helper with `TileCopyToHIVM`; do not rewrite them into

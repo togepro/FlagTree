@@ -413,3 +413,35 @@ def k_bad_dense_tensor_index(src, idx_ptr):
 def test_tile_load_store_contracts(kernel, signature, message):
     with pytest.raises(Exception, match=message):
         compile_to_ttir(kernel, signature)
+
+
+@triton.jit
+def k_bad_tile_store_value_shape(dst):
+    dv = tle.make_partition_view(dst, shape=[64], strides=[1], tile=[16])
+    val = tl.zeros((32,), tl.float32)
+    tle.tile_store(dv, value=val, index=(0,))
+
+
+@triton.jit
+def k_bad_tile_store_value_dtype(dst):
+    dv = tle.make_partition_view(dst, shape=[64], strides=[1], tile=[16])
+    val = tl.zeros((16,), tl.float16)
+    tle.tile_store(dv, value=val, index=(0,))
+
+
+@triton.jit
+def k_bad_sparse_index_dtype(src, idx_ptr):
+    idx = tl.load(idx_ptr + tl.arange(0, 16))
+    view = tle.make_gather_scatter_view(src, shape=[64], strides=[1], tile=[16], sparse_dim=[0])
+    val = tle.tile_load(view, index=(idx,))
+    tle.tile_store(tle.make_partition_view(src, shape=[64], strides=[1], tile=[16]), value=val, index=(0,))
+
+
+@pytest.mark.parametrize("kernel, signature, message", [
+    (k_bad_tile_store_value_shape, {"dst": "*fp32"}, "value shape"),
+    (k_bad_tile_store_value_dtype, {"dst": "*fp32"}, "value dtype"),
+    (k_bad_sparse_index_dtype, {"src": "*fp32", "idx_ptr": "*fp32"}, "must have integer element type"),
+])
+def test_tile_view_payload_index_validation(kernel, signature, message):
+    with pytest.raises(Exception, match=message):
+        compile_to_ttir(kernel, signature)
