@@ -255,6 +255,16 @@ def k_bad_strides_rank(src):
     tle.make_partition_view(src, shape=[64, 64], strides=[64], tile=[16, 16])
 
 
+@triton.jit
+def k_bad_negative_shape(src):
+    tle.make_tensor_view(src, shape=[-4], strides=[1])
+
+
+@triton.jit
+def k_bad_zero_shape(src):
+    tle.make_tensor_view(src, shape=[0], strides=[1])
+
+
 @pytest.mark.parametrize("kernel, message", [
     (k_bad_padding, "padding_value"),
     (k_bad_tile, "positive values in `tile`"),
@@ -262,6 +272,8 @@ def k_bad_strides_rank(src):
     (k_bad_sparse_dim, "unique dimension"),
     (k_bad_sparse_range, "sparse_dim"),
     (k_bad_strides_rank, "same length"),
+    (k_bad_negative_shape, "shape` dimensions must be positive"),
+    (k_bad_zero_shape, "shape` dimensions must be positive"),
 ])
 def test_tensor_view_validation(kernel, message):
     with pytest.raises(Exception, match=message):

@@ -256,3 +256,28 @@ func.func @gm_l1_nd2nz_bad_c0(%v: !tv.tensor_view<16x32xf32, strides=[32, 1]>, %
   tile.copy %v -> %l1 : !tv.tensor_view<16x32xf32, strides=[32, 1]>, !tile.buf<[2, 2, 16, 4], f32, l1>
   return
 }
+
+
+// -----
+
+func.func @negative_tensor_view_size(%src: !tt.ptr<f32>) {
+  %cneg_i64 = arith.constant -4 : i64
+  %cneg = arith.index_cast %cneg_i64 : i64 to index
+  %c1_i64 = arith.constant 1 : i64
+  %c1 = arith.index_cast %c1_i64 : i64 to index
+  // expected-error@+1 {{tensor_view shape dimensions must be positive, got -4}}
+  %base = tv.make_tensor_view %src, sizes = [%cneg], strides = [%c1] : !tt.ptr<f32> -> !tv.tensor_view<?xf32, strides=[?]>
+  tt.return
+}
+
+// -----
+
+func.func @zero_tensor_view_size(%src: !tt.ptr<f32>) {
+  %c0_i64 = arith.constant 0 : i64
+  %c0 = arith.index_cast %c0_i64 : i64 to index
+  %c1_i64 = arith.constant 1 : i64
+  %c1 = arith.index_cast %c1_i64 : i64 to index
+  // expected-error@+1 {{tensor_view shape dimensions must be positive, got 0}}
+  %base = tv.make_tensor_view %src, sizes = [%c0], strides = [%c1] : !tt.ptr<f32> -> !tv.tensor_view<?xf32, strides=[?]>
+  tt.return
+}

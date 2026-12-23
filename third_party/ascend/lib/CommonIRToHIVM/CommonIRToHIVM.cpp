@@ -290,6 +290,12 @@ static Value materializeTensorViewBase(tv::MakeTensorViewOp makeView,
   SmallVector<int64_t> staticStrides;
   for (Value size : makeView.getSizes()) {
     if (auto constant = getFoldedConstantInt(size)) {
+      if (*constant <= 0) {
+        makeView.emitOpError("TensorView shape dimensions must be positive, "
+                             "got ")
+            << *constant;
+        return {};
+      }
       shape.push_back(*constant);
       sizes.push_back(rewriter.getIndexAttr(*constant));
     } else {

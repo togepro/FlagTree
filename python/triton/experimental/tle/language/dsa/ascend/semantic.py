@@ -380,23 +380,25 @@ def _unwrap_outer_constexpr(value):
     return value.value if isinstance(value, tl.constexpr) else value
 
 
-def _convert_extent_to_ir(elem, builder):
+def _convert_extent_to_ir(elem, builder, is_shape=False):
     """Convert one `shape`/`strides` entry to an i64 IR Value."""
     elem = tl._unwrap_if_constexpr(elem)
     if isinstance(elem, int):
         assert -2**63 <= elem < 2**63, \
             f"TensorView `shape`/`strides` are 64 bit, got {elem} which is out of range"
+        if is_shape and (not isinstance(elem, bool) and elem <= 0):
+            raise ValueError(f"TensorView `shape` dimensions must be positive, got {elem}")
         return builder.get_int64(elem)
     if isinstance(elem, tl.tensor):
         return elem.handle
     raise TypeError(f"Unsupported shape/strides element type: {type(elem)}")
 
 
-def _convert_extents_to_ir(list_like, builder):
+def _convert_extents_to_ir(list_like, builder, is_shape=False):
     list_like = _unwrap_outer_constexpr(list_like)
     if hasattr(list_like, "__iter__"):
-        return [_convert_extent_to_ir(elem, builder) for elem in list_like]
-    return [_convert_extent_to_ir(list_like, builder)]
+        return [_convert_extent_to_ir(elem, builder, is_shape) for elem in list_like]
+    return [_convert_extent_to_ir(list_like, builder, is_shape)]
 
 
 def _tv_static_extents(list_like):
@@ -441,7 +443,7 @@ def _make_tensor_view(base, shape, strides, builder):
         base = semantic.cast(base, tl.pointer_type(tl.int8, base.type.address_space))
     static_shape = _tv_static_extents(shape)
     static_strides = _tv_static_extents(strides)
-    shape = _convert_extents_to_ir(shape, builder)
+    shape = _convert_extents_to_ir(shape, builder, is_shape=True)
     strides = _convert_extents_to_ir(strides, builder)
     assert len(shape) == len(strides), "Expected `shape` and `strides` to have the same length"
     handle = builder.create_tensor_view(base.handle, shape, strides)

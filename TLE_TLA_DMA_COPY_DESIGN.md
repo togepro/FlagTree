@@ -533,6 +533,8 @@ CommonIR and one lowering switch.
 Route-independent (for DMA endpoints):
 * endpoint shapes are `!tile.buf` (local) and/or a base unencoded `!tv.tensor_view` (GM);
   legacy pointer/pointer-tensor forms are separate and do not mix with DMA-only attrs;
+  static TensorView shape dimensions must be positive (rejected by frontend, verifier, and
+  lowering);
 * `src.dtype == dst.dtype` except fixpipe destination conversions where the dtype pair must
   be legal for the derived/selected `pre_quant` (or same dtype with `NO_QUANT`);
 * `src.space != dst.space` for DMA routes (same-space copies are UB→UB `hivm.copy` or

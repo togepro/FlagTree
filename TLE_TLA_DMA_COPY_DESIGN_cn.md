@@ -490,7 +490,8 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
 
 与路由无关（针对 DMA 端点）：
 * 端点是本地 `!tile.buf` 和/或 base unencoded GM `!tv.tensor_view`；旧 pointer/
-  pointer-tensor 形式单独处理，不与 DMA 专用属性混用；
+  pointer-tensor 形式单独处理，不与 DMA 专用属性混用；TensorView 静态 shape 维度必须
+  为正（前端、verifier 和 lowering 都会拒绝非正常量）；
 * `src.dtype == dst.dtype`，除非 fixpipe 目标转换路由且 dtype 对匹配推导/选定的
   `pre_quant`（或同 dtype + `NO_QUANT`）；
 * DMA 路由要求 `src.space != dst.space`（同空间 copy 是 UB→UB 的 `hivm.copy` 或被拒绝）；
