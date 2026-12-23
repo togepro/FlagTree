@@ -342,3 +342,95 @@ def test_buffer_shape_is_ignored():
 def test_route_validation_rejects_bad_params(kernel, message):
     with pytest.raises(Exception, match=message):
         compile_to_hivm(kernel, {"X": "*fp32"})
+
+
+@triton.jit
+def k_l0c_constexpr_dma_mode(X):
+    mode: tl.constexpr = FixpipeDMAMode.NZ2DN
+    a = tle.dsa.alloc((1, 1, 16, 16), tl.float32, tle.dsa.ascend.L0C)
+    b = tle.dsa.alloc((16, 16), tl.float16, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b, params=CopyParams(dma_mode=mode))
+
+
+@triton.jit
+def k_bad_encoded_view(src):
+    view = tle.make_partition_view(src, shape=[64], strides=[1], tile=[16])
+    ub = tle.dsa.alloc((16,), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(view, ub)
+
+
+@triton.jit
+def k_bad_shape_gm_ub(src):
+    view = tle.make_tensor_view(src, shape=[128], strides=[1])
+    ub = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(view, ub)
+
+
+@triton.jit
+def k_bad_route_dtype(X):
+    a = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.UB)
+    b = tle.dsa.alloc((64,), tl.float16, tle.dsa.ascend.L1)
+    tle.dsa.copy(a, b)
+
+
+@triton.jit
+def k_bad_l1_l0_rank(X):
+    a = tle.dsa.alloc((64,), tl.float16, tle.dsa.ascend.L1)
+    b = tle.dsa.alloc((16,), tl.float16, tle.dsa.ascend.L0A)
+    tle.dsa.copy(a, b)
+
+
+@triton.jit
+def k_bad_bt_dtype(X):
+    a = tle.dsa.alloc((64,), tl.int32, tle.dsa.ascend.L1)
+    b = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.BT)
+    tle.dsa.copy(a, b, params=CopyParams(bias_len=32))
+
+
+@triton.jit
+def k_bad_mx_dtype(src):
+    view = tle.make_tensor_view(src, shape=[32, 8], strides=[8, 1])
+    l1 = tle.dsa.alloc((2, 2, 16, 2), tl.int8, tle.dsa.ascend.L1)
+    tle.dsa.copy(view, l1, params=CopyParams(mx_scale=True))
+
+
+@triton.jit
+def k_bad_mx_shape(src):
+    view = tle.make_tensor_view(src, shape=[32, 8], strides=[8, 1])
+    l1 = tle.dsa.alloc((2, 2, 16, 4), tl.int8, tle.dsa.ascend.L1)
+    tle.dsa.copy(view, l1, params=CopyParams(mx_scale=True))
+
+
+@triton.jit
+def k_bad_fixpipe_dtype(X):
+    a = tle.dsa.alloc((1, 1, 16, 16), tl.float32, tle.dsa.ascend.L0C)
+    b = tle.dsa.alloc((16, 16), tl.int32, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b, params=CopyParams(dma_mode=FixpipeDMAMode.NZ2ND))
+
+
+@triton.jit
+def k_bad_fixpipe_shape(X):
+    a = tle.dsa.alloc((1, 1, 16, 16), tl.float32, tle.dsa.ascend.L0C)
+    b = tle.dsa.alloc((8, 32), tl.float16, tle.dsa.ascend.UB)
+    tle.dsa.copy(a, b)
+
+
+def test_l0c_constexpr_dma_mode():
+    mlir = compile_to_hivm(k_l0c_constexpr_dma_mode, {"X": "*fp32"})
+    assert "dma_mode = #hivm.dma_mode<nz2dn>" in mlir
+
+
+@pytest.mark.parametrize("kernel, signature, message", [
+    (k_bad_encoded_view, {"src": "*fp32"}, "base unencoded tensor_view"),
+    (k_bad_shape_gm_ub, {"src": "*fp32"}, "requires matching source and destination shapes"),
+    (k_bad_route_dtype, {"X": "*fp32"}, "requires matching source and destination dtypes"),
+    (k_bad_l1_l0_rank, {"X": "*fp32"}, "rank-2 or rank-4"),
+    (k_bad_bt_dtype, {"X": "*fp32"}, "L1->BT requires"),
+    (k_bad_mx_dtype, {"src": "*fp32"}, "mx_scale requires int8 or uint8"),
+    (k_bad_mx_shape, {"src": "*i8"}, "ending in 16x2"),
+    (k_bad_fixpipe_dtype, {"X": "*fp32"}, "unsupported fixpipe source/destination dtype pair"),
+    (k_bad_fixpipe_shape, {"X": "*fp32"}, "cannot derive fixpipe dma_mode"),
+])
+def test_copy_contract_rejects_bad_ir(kernel, signature, message):
+    with pytest.raises(Exception, match=message):
+        compile_to_hivm(kernel, signature)

@@ -376,7 +376,7 @@ view can be genuinely ambiguous.
 | route / engine / pipe | `(src.space, dst.space)` with a GM `tv.tensor_view` counted as GM; pipe is fixed by the HIVM op (§1.1) |
 | tile extents | local buffer shape and GM `tv.tensor_view` shape, compared logically; must agree |
 | `dma_mode` (fixpipe) | explicit `params.dma_mode` if set; else dst rank 4 fractal → `NZ2NZ`; dst rank 2 with shape `src.logical[M,N]` → `NZ2ND`; dst rank 2 with shape `[N,M]` and non-square → `NZ2DN`; square/ambiguous or unavailable logical source shape → error (require explicit override) |
-| `pre_quant` (fixpipe) | dtype pair + `quant_scale` presence. No scale: f32→f16 `F322F16`, f32→bf16 `F322BF16`, i32→i8 `S322I8`; direct-conversion pairs `NO_QUANT` (same dtype, f32→i8/u8, i32→u8/f16); other pairs leave `NO_QUANT` and backend capability decides. With `quant_scale`: f32→f16 `QF322F16_PRE`, f32→bf16 `QF322BF16_PRE`, f32→f32 `QF322F32_PRE`; other pairs error (v1 restriction). `QF322BF16_PRE` is GM-only in C310 profile |
+| `pre_quant` (fixpipe) | dtype pair + `quant_scale` presence. No scale: f32→f16 `F322F16`, f32→bf16 `F322BF16`, i32→i8 `S322I8`; direct-conversion pairs `NO_QUANT` mirroring the HIVM contract (f32→f32, i32→i32/i16/f16/u8, f32→i8/u8); any other pair is rejected by frontend and verifier. With `quant_scale`: f32→f16 `QF322F16_PRE`, f32→bf16 `QF322BF16_PRE`, f32→f32 `QF322F32_PRE`; other pairs error and `QF*` requires the scale operand (v1 restriction). `QF322BF16_PRE` is GM-only in C310 profile |
 | `bias_len` (l12bt) | static `src.shape[-1]` when `params.bias_len` is `None`; must be compile-time static in v1 (dynamic rejected) |
 | `is_transposed` (l12l0) | `params.transpose` only (default false); no automatic mirrored-shape inference |
 | `is_transposed` (load_scale) | always false (only supported value) |
@@ -504,24 +504,29 @@ CommonIR and one lowering switch.
 
 #### 4.2.1 Exact `tile.copy` operand/parser schema and compatibility
 
-* Add `AttrSizedOperandSegments` to `CopyOp`. Operand segments are ordered
-  `[predication (variadic TT_Tensor), quant_scale (optional AnyFloat/f32)]`; existing
-  generic/masked IR with only `predication` must keep parsing and printing unchanged.
+* `CopyOp` keeps one unfragmented variadic trailing operand group (`extra`) rather than
+  `AttrSizedOperandSegments`. This preserves pre-existing generic two-operand
+  `"tile.copy"` IR without requiring `operandSegmentSizes`; predication operands are ranked
+  tensors and an optional trailing `f32` operand is the fixpipe `quant_scale`.
+  `getPredication()` / `getQuantScale()` slice that group, while `getMask()` / `getOther()`
+  keep their old semantics.
 * Custom parser/printer keeps the current `src -> dst` form and legacy `mask`/`other`
   predication form; it additionally accepts/prints an optional `quant_scale(%q : f32)` group
-  for fixpipe routes. Builders always populate `operandSegmentSizes`; `getMask()`/`getOther()`
-  read the predication segment, and a new `getQuantScale()` reads the optional operand.
+  for fixpipe routes. The parser reads attributes into a `NamedAttrList`, validates inherent
+  attributes through the generated `setPropertiesFromAttr` conversion (rejecting invalid
+  enum/type/unit values with a parser diagnostic), preserves discardable attributes, and
+  rejects duplicate `#tile.fixpipe` parameter keys.
 * `bias_len` is an `i64` static attr (not an operand) in v1; `dma_mode` lives inside
   `#tile.fixpipe<dma_mode=...>`.
-* The CommonIRToHIVM pass guard currently rejects any `tile.copy` with more than two operands
-  (`op->getNumOperands() == 2`). Replace it with explicit checks on `getPredication()` /
-  `getQuantScale()` so a valid fixpipe `quant_scale` operand is not reported as masked copy.
+* The CommonIRToHIVM pass guard checks `getPredication()` / `getQuantScale()` explicitly, so
+  a valid fixpipe `quant_scale` operand is not reported as a masked copy.
 * Verifier gating: strict route/dtype/shape checks run only for Ascend DMA endpoints
   (on-chip `!tile.buf` spaces plus a base unencoded GM `!tv.tensor_view`, with no legacy
-  pointer/predication). Existing generic/masked CUDA-style `tile.copy` and legacy pointer
-  paths keep their current validation; DMA-only attrs/operands (`fixpipe`, `mx_scale`,
-  `cache_policy`, `atomic`, `bias_len`, `quant_scale`, etc.) on a legacy pointer path are
-  rejected.
+  pointer/predication). Any encoded `!tv.tensor_view` endpoint is rejected explicitly by the
+  verifier, Python frontend, and lowering. Generic/masked CUDA-style `tile.copy` on non-Ascend
+  buffer spaces and legacy pointer paths keep their existing validation; DMA-only
+  attrs/operands (`fixpipe`, `mx_scale`, `cache_policy`, `atomic`, `bias_len`, `quant_scale`,
+  etc.) on a legacy pointer path are rejected.
 
 ### 4.3 Verifier rules (in `CopyOp::verify`)
 
@@ -640,9 +645,13 @@ HIVM:      hivm-infer-data-layout  → fractal shapes, zN/nZ, insert nd2nz/conve
 
 Pointers / lowered operands:
 * `getAsMemRef` converts `!tile.buf` with `mapMemSpaceToHIVM`. A base `tv.tensor_view` GM
-  operand lowers to a GM memref through the shared TensorView pointer legalization
-  (`commonir-tv-ptr-legalize` / reinterpret cast), not a second pointer-view path; ensure
-  this runs before `TileCopyToHIVM`.
+  operand lowers through the shared TensorView pointer legalization
+  (`commonir-tv-ptr-legalize`); its runtime sizes/strides are materialized into a concrete GM
+  memref with `memref.reinterpret_cast`, then dead `tv.make_*_view` ops are erased. Encoded
+  views are rejected rather than treated as dense GM views.
+* Dense/payload DMA lowering guards zero-length transfers (`scf.if` over positive valid
+  lengths) and bounds-checks negative block indices so out-of-range tiles pad/skip instead
+  of issuing negative-offset or zero-length HIVM DMA.
 * Extend `mapMemSpaceToHIVM` for `BT`/`FB` (`BiasBUF`/`FixBUF`) and expose them in
   `ascend_ir.cc` / `tle_ir.cc`; do not allocate GM/BT/FB via `tile.alloc` in v1 (BT/FB
   allocation lowering unverified; tests may use typed buffer arguments/views).

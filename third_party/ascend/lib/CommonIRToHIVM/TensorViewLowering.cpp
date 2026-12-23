@@ -283,6 +283,18 @@ Value emitPayloadGmView(OpBuilder &b, Location loc,
       loc, gmTy, info.base, OpFoldResult(offset), sizes, strides);
 }
 
+static Value emitAllPayloadLengthsPositive(OpBuilder &b, Location loc,
+                                             ValueRange lengths) {
+  Value allPositive = b.create<arith::ConstantIntOp>(loc, 1, /*width=*/1);
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  for (Value length : lengths) {
+    Value positive = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sgt, length, zero);
+    allPositive = b.create<arith::AndIOp>(loc, allPositive, positive);
+  }
+  return allPositive;
+}
+
 Value emitPayloadBufferSubview(OpBuilder &b, Location loc, Value buffer,
                                const TensorViewAccessInfo &info,
                                ArrayRef<Value> coords,
@@ -374,6 +386,8 @@ Value emitPerIndexPayloadGather(OpBuilder &b, Location loc,
 
   Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
   Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value nonEmpty =
+      emitAllPayloadLengthsPositive(b, loc, validLengths);
 
   SmallVector<Value> coords;
   Value inBounds;
@@ -399,16 +413,20 @@ Value emitPerIndexPayloadGather(OpBuilder &b, Location loc,
     }
 
     auto loadBlock = [&](OpBuilder &nested, Location nestedLoc) {
-      SmallVector<Value> leadingLogical =
-          emitLeadingLogical(nested, nestedLoc, info, indices, coords);
-      Value offset = emitPayloadBaseOffset(nested, nestedLoc, info, indices,
-                                           leadingLogical);
-      Value gm = emitPayloadGmView(nested, nestedLoc, info, offset, nLeading,
-                                   validLengths);
-      Value ubBlock = emitPayloadBufferSubview(nested, nestedLoc, buffer, info,
-                                               coords, validLengths);
-
-      nested.create<hivm::LoadOp>(nestedLoc, TypeRange{}, gm, ubBlock);
+      nested.create<scf::IfOp>(
+          nestedLoc, nonEmpty,
+          [&](OpBuilder &inner, Location innerLoc) {
+            SmallVector<Value> leadingLogical =
+                emitLeadingLogical(inner, innerLoc, info, indices, coords);
+            Value offset = emitPayloadBaseOffset(inner, innerLoc, info, indices,
+                                                 leadingLogical);
+            Value gm = emitPayloadGmView(inner, innerLoc, info, offset, nLeading,
+                                         validLengths);
+            Value ubBlock = emitPayloadBufferSubview(
+                inner, innerLoc, buffer, info, coords, validLengths);
+            inner.create<hivm::LoadOp>(innerLoc, TypeRange{}, gm, ubBlock);
+            inner.create<scf::YieldOp>(innerLoc);
+          });
     };
     if (!inBounds) {
       loadBlock(b, loc);
@@ -458,6 +476,8 @@ LogicalResult emitPerIndexPayloadScatter(OpBuilder &b, Location loc,
 
   Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
   Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value nonEmpty =
+      emitAllPayloadLengthsPositive(b, loc, validLengths);
 
   SmallVector<Value> coords;
   Value inBounds;
@@ -477,16 +497,20 @@ LogicalResult emitPerIndexPayloadScatter(OpBuilder &b, Location loc,
   }
 
   auto storeBlock = [&](OpBuilder &nested, Location nestedLoc) {
-    SmallVector<Value> leadingLogical =
-        emitLeadingLogical(nested, nestedLoc, info, indices, coords);
-    Value offset =
-        emitPayloadBaseOffset(nested, nestedLoc, info, indices, leadingLogical);
-    Value gm = emitPayloadGmView(nested, nestedLoc, info, offset, nLeading,
-                                 validLengths);
-    Value ubBlock = emitPayloadBufferSubview(nested, nestedLoc, ub, info,
-                                             coords, validLengths);
-
-    nested.create<hivm::StoreOp>(nestedLoc, TypeRange{}, ubBlock, gm);
+    nested.create<scf::IfOp>(
+        nestedLoc, nonEmpty,
+        [&](OpBuilder &inner, Location innerLoc) {
+          SmallVector<Value> leadingLogical =
+              emitLeadingLogical(inner, innerLoc, info, indices, coords);
+          Value offset = emitPayloadBaseOffset(inner, innerLoc, info, indices,
+                                               leadingLogical);
+          Value gm = emitPayloadGmView(inner, innerLoc, info, offset, nLeading,
+                                       validLengths);
+          Value ubBlock = emitPayloadBufferSubview(inner, innerLoc, ub, info,
+                                                   coords, validLengths);
+          inner.create<hivm::StoreOp>(innerLoc, TypeRange{}, ubBlock, gm);
+          inner.create<scf::YieldOp>(innerLoc);
+        });
   };
   if (!inBounds) {
     storeBlock(b, loc);

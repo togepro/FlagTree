@@ -94,6 +94,17 @@ def is_tensor_view(value: Any) -> bool:
             "tensor" in type(value).__module__.lower())
 
 
+def _tensor_view_kind(value: Any):
+    kind = getattr(value, "view_kind", None)
+    if kind is None:
+        kind = getattr(getattr(value, "type", None), "view_kind", None)
+    return kind
+
+
+def is_encoded_tensor_view(value: Any) -> bool:
+    return is_tensor_view(value) and _tensor_view_kind(value) is not None
+
+
 def is_dma_endpoint(value: Any) -> bool:
     return is_buffer(value) or is_tensor_view(value)
 
@@ -147,6 +158,8 @@ def _dtype_key(dt) -> str:
         return "bf16"
     if dt == getattr(tl, "int32", None):
         return "i32"
+    if dt == getattr(tl, "int16", None):
+        return "i16"
     if dt == getattr(tl, "int8", None):
         return "i8"
     if dt == getattr(tl, "uint8", None):
@@ -179,7 +192,22 @@ def _derive_pre_quant(src_dt: str, dst_dt: str, has_scale: bool) -> str:
         return "f322bf16"
     if src_dt == "i32" and dst_dt == "i8":
         return "s322i8"
-    return "no_quant"
+    direct_pairs = {
+        ("f32", "f32"),
+        ("i32", "i32"),
+        ("i32", "i16"),
+        ("i32", "f16"),
+        ("i32", "u8"),
+        ("f32", "i8"),
+        ("f32", "u8"),
+    }
+    if (src_dt, dst_dt) in direct_pairs:
+        return "no_quant"
+    raise ValueError(
+        f"unsupported fixpipe source/destination dtype pair {src_dt}->{dst_dt}; "
+        "the fixpipe contract supports f32->f16/f32/i8/u8, "
+        "f32->bf16, i32->i8/i32/i16/f16/u8, and scaled f32->f16/bf16/f32"
+    )
 
 
 def _logical_l0c_shape(shape):
@@ -193,16 +221,27 @@ def _logical_l0c_shape(shape):
     return None
 
 
-def _derive_dma_mode(params: CopyParams, src, dst) -> str:
+def _derive_dma_mode(dma_mode, src, dst) -> str:
     dst_shape = _shape_of(dst)
     src_shape = _shape_of(src)
-    if params.dma_mode is not None:
-        mode = params.dma_mode.value
+    logical = _logical_l0c_shape(src_shape)
+    if dma_mode is not None:
+        mode = dma_mode.value if isinstance(dma_mode, FixpipeDMAMode) else dma_mode
         if dst_shape is not None:
-            if mode == "nz2nz" and len(dst_shape) != 4:
-                raise ValueError("CopyParams.dma_mode=NZ2NZ requires a rank-4 fractal destination")
-            if mode in ("nz2nd", "nz2dn") and len(dst_shape) != 2:
-                raise ValueError("CopyParams.dma_mode=NZ2ND/NZ2DN requires a rank-2 destination")
+            if mode == "nz2nz":
+                if len(dst_shape) != 4:
+                    raise ValueError("CopyParams.dma_mode=NZ2NZ requires a rank-4 fractal destination")
+            elif mode in ("nz2nd", "nz2dn"):
+                if len(dst_shape) != 2:
+                    raise ValueError("CopyParams.dma_mode=NZ2ND/NZ2DN requires a rank-2 destination")
+                if logical is not None and all(d is not None for d in dst_shape):
+                    expected = logical if mode == "nz2nd" else [logical[1], logical[0]]
+                    if dst_shape != expected:
+                        raise ValueError(
+                            f"CopyParams.dma_mode={mode.upper()} requires destination shape "
+                            f"{expected}, got {dst_shape}")
+            else:
+                raise ValueError(f"unsupported CopyParams.dma_mode value {mode!r}")
         return mode
     if dst_shape is None:
         raise ValueError(
@@ -216,7 +255,6 @@ def _derive_dma_mode(params: CopyParams, src, dst) -> str:
             f"fixpipe destination rank {len(dst_shape)} is not supported; "
             "expected rank 2 (ND) or rank 4 (fractal) or explicit dma_mode"
         )
-    logical = _logical_l0c_shape(src_shape)
     if logical is None:
         raise ValueError(
             "fixpipe dma_mode cannot be derived because the L0C source logical "
@@ -259,11 +297,33 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     _check_field_kind("ub_sub_block", values["ub_sub_block"], SubBlock)
     _check_field_kind("atomic", values["atomic"], AtomicKind)
 
+    for endpoint in (src, dst):
+        if is_encoded_tensor_view(endpoint):
+            raise ValueError(
+                "tle.dsa.copy requires base unencoded tensor_view endpoints; "
+                "encoded views are only supported by tle.tile_load/tle.tile_store")
     src_space = _space_name(src)
     dst_space = _space_name(dst)
     if src_space is None or dst_space is None:
         raise ValueError("tle.dsa.copy buffer endpoints require a memory space")
     route = (src_space, dst_space)
+    src_shape = _shape_of(src)
+    dst_shape = _shape_of(dst)
+    src_dt = _dtype_key(_dtype_of(src))
+    dst_dt = _dtype_key(_dtype_of(dst))
+
+    def shape_compatible(a, b):
+        if a is None or b is None:
+            return True
+        if len(a) != len(b):
+            return False
+        return all(x == y or x is None or y is None for x, y in zip(a, b))
+
+    def require_same_shape():
+        if not shape_compatible(src_shape, dst_shape):
+            raise ValueError(
+                f"tle.dsa.copy route {src_space}->{dst_space} requires matching "
+                f"source and destination shapes, got {src_shape} and {dst_shape}")
     supported = {
         ("gm", "ub"), ("ub", "gm"), ("gm", "l1"), ("ub", "l1"),
         ("l1", "ub"), ("l1", "l0a"), ("l1", "l0b"), ("l1", "bt"),
@@ -277,7 +337,7 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     if route not in supported:
         raise ValueError(
             f"unsupported tle.dsa.copy route {src_space}->{dst_space}; "
-            "supported DMA routes are GM<->UB, GM<->L1, UB<->L1, UB->GM, "
+            "supported DMA routes are GM->UB, UB->GM, GM->L1, UB->L1, L1->UB, "
             "L1->L0A/B, L1->BT, L0C->GM/UB/L1, and UB->UB"
         )
 
@@ -301,6 +361,82 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     reject_unless("ub_split", {("l0c", "ub")})
     reject_unless("ub_sub_block", {("l0c", "ub")})
 
+    if route in {("gm", "ub"), ("ub", "gm"), ("ub", "l1"), ("l1", "ub")}:
+        require_same_shape()
+    mx_scale_route = route == ("gm", "l1") and values["mx_scale"] is True
+    if (route[0] != "l0c" and route != ("l1", "bt") and not mx_scale_route
+            and src_dt != dst_dt):
+        raise ValueError(
+            f"tle.dsa.copy route {src_space}->{dst_space} requires matching "
+            f"source and destination dtypes, got {src_dt}->{dst_dt}")
+    if route in {("ub", "l1"), ("l1", "ub")}:
+        if src_dt not in ("f16", "bf16", "f32"):
+            raise ValueError(
+                f"UB<->L1 copies require f16, bf16, or f32 element types, got {src_dt}")
+    if route in {("l1", "l0a"), ("l1", "l0b")}:
+        for role, shape in (("source", src_shape), ("destination", dst_shape)):
+            if (shape is None or len(shape) not in (2, 4) or
+                    any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                        for d in shape)):
+                raise ValueError(
+                    f"L1->L0A/B requires static positive rank-2 or rank-4 "
+                    f"{role} shapes, got {shape}")
+        if src_dt not in ("f16", "bf16", "f32"):
+            raise ValueError(
+                f"L1->L0A/B copies require f16, bf16, or f32 element types, got {src_dt}")
+    if route == ("l1", "bt"):
+        if (src_dt, dst_dt) not in {
+            ("f16", "f32"), ("bf16", "f32"), ("f32", "f32"), ("i32", "i32")
+        }:
+            raise ValueError(
+                f"L1->BT requires f16/bf16/f32->f32 or i32->i32 element types, "
+                f"got {src_dt}->{dst_dt}")
+    if route == ("gm", "l1"):
+        if values["mx_scale"] is True:
+            if src_dt not in ("i8", "u8") or dst_dt != src_dt:
+                raise ValueError(
+                    "CopyParams.mx_scale requires int8 or uint8 source and "
+                    f"destination element types, got {src_dt}->{dst_dt}")
+            if src_shape is not None:
+                if (len(src_shape) != 2 or
+                        any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                            for d in src_shape) or src_shape[-1] % 2 != 0):
+                    raise ValueError(
+                        "mx_scale requires a static positive rank-2 source shape "
+                        f"with an even last dimension, got {src_shape}")
+            if dst_shape is not None:
+                if (len(dst_shape) != 4 or
+                        any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                            for d in dst_shape) or dst_shape[2] != 16 or dst_shape[3] != 2):
+                    raise ValueError(
+                        "mx_scale requires a static positive rank-4 fractal L1 "
+                        f"destination ending in 16x2, got {dst_shape}")
+        else:
+            if not (src_dt in ("f16", "bf16", "f32") or src_dt.startswith("fp8")):
+                raise ValueError(
+                    "GM->L1 nd2nz requires f16, bf16, f32, or fp8 element types, "
+                    f"got {src_dt}")
+            if src_shape is not None and (
+                    len(src_shape) != 2 or
+                    any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                        for d in src_shape)):
+                raise ValueError(
+                    f"GM->L1 nd2nz requires a static positive rank-2 GM source shape, got {src_shape}")
+            if dst_shape is not None:
+                if len(dst_shape) == 2:
+                    if src_shape is not None and dst_shape != src_shape:
+                        raise ValueError(
+                            f"GM->L1 nd2nz destination shape {dst_shape} must match "
+                            f"the logical source shape {src_shape}")
+                elif len(dst_shape) == 4:
+                    if (any(not isinstance(d, int) or isinstance(d, bool) or d <= 0
+                            for d in dst_shape) or dst_shape[2] != 16):
+                        raise ValueError(
+                            f"GM->L1 nd2nz rank-4 fractal destination must have positive dims ending in 16, got {dst_shape}")
+                else:
+                    raise ValueError(
+                        f"GM->L1 nd2nz destination must be rank 2 or rank 4, got {dst_shape}")
+
     if values["mx_scale"] is not None and not isinstance(values["mx_scale"], bool):
         raise TypeError("CopyParams.mx_scale must be a bool or None")
     for bname in ("transpose", "split_channels", "pad_c0"):
@@ -318,9 +454,8 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
         raise ValueError("CopyParams.cache_policy=NO_ALLOCATE is not supported on GM->UB")
     bias_len = values["bias_len"]
     if route == ("l1", "bt"):
-        src_shape = _shape_of(src)
         if bias_len is None:
-            if not src_shape or not src_shape:
+            if not src_shape:
                 raise ValueError("L1->BT bias_len requires a static source shape")
             bias_len = src_shape[-1]
         if not isinstance(bias_len, int) or isinstance(bias_len, bool):
@@ -332,9 +467,7 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
     pre_quant = None
     has_quant_scale = values["quant_scale"] is not None
     if route[0] == "l0c":
-        dma_mode = _derive_dma_mode(params, src, dst)
-        src_dt = _dtype_key(_dtype_of(src))
-        dst_dt = _dtype_key(_dtype_of(dst))
+        dma_mode = _derive_dma_mode(values["dma_mode"], src, dst)
         pre_quant = _derive_pre_quant(src_dt, dst_dt, has_quant_scale)
         if values["quant_scale"] is not None:
             qs = values["quant_scale"]
@@ -348,10 +481,6 @@ def normalize_copy_params(src, dst, params: Optional[CopyParams]) -> Dict[str, A
                 raise ValueError(
                     "CopyParams.ub_sub_block cannot be combined with a split ub_split"
                 )
-        if values["split_channels"] is not None and route != ("l0c", "l1"):
-            raise ValueError("CopyParams.split_channels applies only to L0C->L1")
-        if values["pad_c0"] is not None and route != ("l0c", "l1"):
-            raise ValueError("CopyParams.pad_c0 applies only to L0C->L1")
 
     normalized = {
         "cache_policy": cache_policy.value if cache_policy is not None else None,

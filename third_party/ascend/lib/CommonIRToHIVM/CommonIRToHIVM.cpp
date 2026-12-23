@@ -185,6 +185,8 @@ static Value getAsMemRef(Value val, PatternRewriter &rewriter) {
   else if (auto tensorTy = dyn_cast<tile::TensorType>(val.getType()))
     targetTy = convertTensorToMemRef(tensorTy);
   else if (auto viewTy = dyn_cast<tv::TensorViewType>(val.getType())) {
+    if (viewTy.getEncoding())
+      return {};
     auto gmSpace = hivm::AddressSpaceAttr::get(
         val.getType().getContext(), hivm::AddressSpace::GM);
     MemRefLayoutAttrInterface layout;
@@ -221,6 +223,78 @@ static Value getAsMemRef(Value val, PatternRewriter &rewriter) {
   return rewriter
       .create<UnrealizedConversionCastOp>(val.getLoc(), targetTy, val)
       ->getResult(0);
+}
+
+static std::optional<int64_t> getFoldedConstantInt(Value value,
+                                                   unsigned depth = 0) {
+  if (!value || depth > 8)
+    return std::nullopt;
+  if (auto constant = getConstantIntValue(value))
+    return constant;
+  Operation *def = value.getDefiningOp();
+  if (!def || def->getNumOperands() != 1)
+    return std::nullopt;
+  StringRef name = def->getName().getStringRef();
+  if (name == "arith.index_cast" || name == "arith.index_castui" ||
+      name == "arith.extsi" || name == "arith.extui" ||
+      name == "arith.trunci")
+    return getFoldedConstantInt(def->getOperand(0), depth + 1);
+  return std::nullopt;
+}
+
+/// Materialize a concrete GM memref for a base TensorView from the runtime
+/// sizes/strides carried by its MakeTensorViewOp. Using the view *type* alone
+/// would leave the frontend's all-dynamic shape/strides in the DMA descriptor.
+static Value materializeTensorViewBase(tv::MakeTensorViewOp makeView,
+                                       PatternRewriter &rewriter) {
+  Value base = getAsMemRef(makeView.getSource(), rewriter);
+  if (!isa<MemRefType>(base.getType()))
+    return {};
+  base = castDefaultMemrefToGM(base, makeView.getLoc(), rewriter);
+
+  SmallVector<OpFoldResult> sizes;
+  SmallVector<OpFoldResult> strides;
+  SmallVector<int64_t> shape;
+  SmallVector<int64_t> staticStrides;
+  for (Value size : makeView.getSizes()) {
+    if (auto constant = getFoldedConstantInt(size)) {
+      shape.push_back(*constant);
+      sizes.push_back(rewriter.getIndexAttr(*constant));
+    } else {
+      shape.push_back(ShapedType::kDynamic);
+      sizes.push_back(size);
+    }
+  }
+  for (Value stride : makeView.getStrides()) {
+    if (auto constant = getFoldedConstantInt(stride)) {
+      staticStrides.push_back(*constant);
+      strides.push_back(rewriter.getIndexAttr(*constant));
+    } else {
+      staticStrides.push_back(ShapedType::kDynamic);
+      strides.push_back(stride);
+    }
+  }
+  if (shape.size() != staticStrides.size())
+    return {};
+  auto viewTy = cast<tv::TensorViewType>(makeView.getResult().getType());
+  auto layout = StridedLayoutAttr::get(rewriter.getContext(),
+                                       ShapedType::kDynamic, staticStrides);
+  auto gmSpace = hivm::AddressSpaceAttr::get(rewriter.getContext(),
+                                             hivm::AddressSpace::GM);
+  auto gmTy = MemRefType::get(shape, viewTy.getElementType(), layout, gmSpace);
+  Value zero = rewriter.create<arith::ConstantIndexOp>(makeView.getLoc(), 0);
+  return rewriter.create<memref::ReinterpretCastOp>(
+      makeView.getLoc(), gmTy, base, OpFoldResult(zero), sizes, strides);
+}
+
+static Value materializeDmaEndpoint(Value value, PatternRewriter &rewriter) {
+  if (auto viewTy = dyn_cast<tv::TensorViewType>(value.getType())) {
+    if (viewTy.getEncoding())
+      return {};
+    if (auto makeView = value.getDefiningOp<tv::MakeTensorViewOp>())
+      return materializeTensorViewBase(makeView, rewriter);
+  }
+  return getAsMemRef(value, rewriter);
 }
 
 static bool isTensorOfPointer(Type ty) {
@@ -262,7 +336,7 @@ inline PaddingValue getPaddingValue(tv::PaddingValue value) {
 // Trace a `tile.load`/`tile.store` operand back to the `tv.make_*_view` that
 // produced it and gather the tile geometry. Handles both partition and strided
 // encodings; for a partition view the traversal stride equals the tile size.
-static TensorViewAccessInfo traceView(Value view, PatternRewriter &rewriter) {
+static TensorViewAccessInfo traceView(Value view) {
   TensorViewAccessInfo info;
   auto viewTy = dyn_cast<tv::TensorViewType>(view.getType());
   if (!viewTy)
@@ -327,10 +401,8 @@ static TensorViewAccessInfo traceView(Value view, PatternRewriter &rewriter) {
       makeView.getSizes().size() != baseTy.getStrides().size())
     return info;
 
-  Value base = getAsMemRef(makeView.getSource(), rewriter);
-  if (!isa<MemRefType>(base.getType()))
+  if (!makeView.getSource())
     return info;
-  base = castDefaultMemrefToGM(base, makeView.getLoc(), rewriter);
 
   for (int64_t tileSize : tile)
     if (tileSize <= 0)
@@ -347,7 +419,7 @@ static TensorViewAccessInfo traceView(Value view, PatternRewriter &rewriter) {
         return TensorViewAccessInfo();
   }
 
-  info.base = base;
+  info.base = makeView.getSource();
   info.padding = padding;
 
   if (isa<tv::GatherScatterViewAttr>(enc))
@@ -364,6 +436,12 @@ static TensorViewAccessInfo traceView(Value view, PatternRewriter &rewriter) {
   info.sparseDims = std::move(sparseDims);
   info.shape.assign(makeView.getSizes().begin(), makeView.getSizes().end());
   info.staticShape.assign(baseTy.getShape().begin(), baseTy.getShape().end());
+  for (unsigned d = 0; d < info.staticShape.size(); ++d) {
+    if (!ShapedType::isDynamic(info.staticShape[d]))
+      continue;
+    if (auto c = getFoldedConstantInt(info.shape[d]))
+      info.staticShape[d] = *c;
+  }
   info.strides.assign(makeView.getStrides().begin(),
                       makeView.getStrides().end());
 
@@ -371,18 +449,31 @@ static TensorViewAccessInfo traceView(Value view, PatternRewriter &rewriter) {
   // are built from constants (a make_tensor_view on a runtime pointer carries
   // `strides=[?, ?]`), so fold each operand's constant value in here. Without
   // this, any contiguity test over `staticStrides` is unsatisfiable in
-  // practice.
+  // practice. Frontend constants are wrapped in arith.index_cast, so fold
+  // through integral casts too.
   info.staticStrides.assign(baseTy.getStrides().begin(),
                             baseTy.getStrides().end());
   for (unsigned d = 0; d < info.staticStrides.size(); ++d) {
     if (!ShapedType::isDynamic(info.staticStrides[d]))
       continue;
-    if (auto c = getConstantIntValue(info.strides[d]))
+    if (auto c = getFoldedConstantInt(info.strides[d]))
       info.staticStrides[d] = *c;
   }
 
   info.ok = true;
   return info;
+}
+
+/// Materialize the GM base memref after all pure validation has succeeded, so
+/// a failed pattern match never leaves conversion casts behind.
+static bool materializeViewBase(TensorViewAccessInfo &info,
+                                PatternRewriter &rewriter) {
+  Value rawBase = info.base;
+  Value base = getAsMemRef(rawBase, rewriter);
+  if (!isa<MemRefType>(base.getType()))
+    return false;
+  info.base = castDefaultMemrefToGM(base, rawBase.getLoc(), rewriter);
+  return true;
 }
 
 // Compute the flat element offset of the tile selected by `indices`, and
@@ -410,8 +501,11 @@ static Value emitViewGeometry(OpBuilder &builder, Location loc,
       Value remaining = builder.create<arith::SubIOp>(loc, extent, logical);
       Value length = builder.create<arith::MinSIOp>(loc, remaining, tileSize);
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-      validLengths->push_back(
-          builder.create<arith::MaxSIOp>(loc, length, zero));
+      Value clamped = builder.create<arith::MaxSIOp>(loc, length, zero);
+      Value nonNegative = builder.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sge, index, zero);
+      validLengths->push_back(builder.create<arith::SelectOp>(
+          loc, nonNegative, clamped, zero));
     }
 
     Value stride = asIndexValue(builder, loc, info.strides[baseDim]);
@@ -538,6 +632,18 @@ static Value emitAllInBounds(OpBuilder &b, Location loc,
   return allIn;
 }
 
+static Value emitAllPositive(OpBuilder &b, Location loc,
+                             ValueRange lengths) {
+  Value allPositive = b.create<arith::ConstantIntOp>(loc, 1, /*width=*/1);
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  for (Value length : lengths) {
+    Value positive = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sgt, length, zero);
+    allPositive = b.create<arith::AndIOp>(loc, allPositive, positive);
+  }
+  return allPositive;
+}
+
 // Load a dense (partition/strided) tile, choosing at runtime between a
 // whole-tile DMA and the padded boundary path. Whether the tile stays in
 // bounds is a runtime property of the base view's shape, so scf.if picks the
@@ -633,7 +739,7 @@ static LogicalResult lowerViewLoad(tile::LoadOp op, PatternRewriter &rewriter) {
   if (!resultTy)
     return rewriter.notifyMatchFailure(op, "expected ranked tensor result");
 
-  TensorViewAccessInfo info = traceView(op.getSrc(), rewriter);
+  TensorViewAccessInfo info = traceView(op.getSrc());
   if (!info.ok || op.getIndices().size() != info.rank() ||
       resultTy.getRank() != static_cast<int64_t>(info.rank()) ||
       resultTy.getElementType() != info.elementType ||
@@ -652,6 +758,20 @@ static LogicalResult lowerViewLoad(tile::LoadOp op, PatternRewriter &rewriter) {
     return rewriter.notifyMatchFailure(
         op, "TensorView load: dst_space other than UB is unsupported");
 
+  // Preflight the gather before mutating the IR: materialization and element
+  // emitters must only run once every pattern precondition is known to hold.
+  if (info.isSparse()) {
+    auto access = analyzeGatherScatterAccess(info, op.getIndices());
+    if (failed(access))
+      return rewriter.notifyMatchFailure(
+          op, "TensorView load: malformed gather_scatter indices");
+    auto plan = chooseTensorViewPlan(info, *access);
+    if (failed(plan))
+      return rewriter.notifyMatchFailure(
+          op, "TensorView load: view is not lowerable as a gather");
+  }
+  if (!materializeViewBase(info, rewriter))
+    return rewriter.notifyMatchFailure(op, "unsupported TensorView base");
   Value pad = emitPadConstant(rewriter, loc, info.elementType, info.padding);
 
   // PartitionView/StridedView
@@ -668,11 +788,6 @@ static LogicalResult lowerViewLoad(tile::LoadOp op, PatternRewriter &rewriter) {
 
   // GatherScatterView selects per-index payload DMA when the strategy permits,
   // otherwise scalar transfer. Out-of-bounds elements take the padding value.
-  // emitGatherLoad covers every lowerable gather: its own ScalarTransfer
-  // branch is the element-wise path, so there is no fallback to add here.
-  // A failure means the view is not lowerable at all, which leaves the
-  // tile.load for whoever can handle it rather than being quietly dropped.
-  // GatherScatterView
   auto gathered = emitGatherLoad(rewriter, loc, info, op.getIndices(), resultTy,
                                  space, pad);
   if (failed(gathered))
@@ -691,7 +806,7 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   if (!valueTy)
     return rewriter.notifyMatchFailure(op, "expected ranked tensor source");
 
-  TensorViewAccessInfo info = traceView(op.getDst(), rewriter);
+  TensorViewAccessInfo info = traceView(op.getDst());
   if (!info.ok || op.getIndices().size() != info.rank() ||
       valueTy.getRank() != static_cast<int64_t>(info.rank()) ||
       valueTy.getElementType() != info.elementType ||
@@ -711,11 +826,17 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
     return rewriter.notifyMatchFailure(
         op, "TensorView store: src_space other than UB is unsupported");
 
-  // A gather_scatter view writes valid payloads or scalar elements to their
-  // indexed coordinates. As on the load side, emitScatterStore's
-  // ScalarTransfer branch *is* the element-wise scatter, so a failure means
-  // the view is not lowerable rather than "take the slow path".
   if (!info.sparseDims.empty()) {
+    auto access = analyzeGatherScatterAccess(info, op.getIndices());
+    if (failed(access))
+      return rewriter.notifyMatchFailure(
+          op, "TensorView store: malformed gather_scatter indices");
+    auto plan = chooseTensorViewPlan(info, *access);
+    if (failed(plan))
+      return rewriter.notifyMatchFailure(
+          op, "TensorView store: view is not lowerable as a scatter");
+    if (!materializeViewBase(info, rewriter))
+      return rewriter.notifyMatchFailure(op, "unsupported TensorView base");
     if (failed(emitScatterStore(rewriter, loc, info, op.getIndices(),
                                 op.getSrc(), srcSpace)))
       return rewriter.notifyMatchFailure(op, "TensorView store: view is not "
@@ -724,10 +845,11 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
     return success();
   }
 
+  if (!materializeViewBase(info, rewriter))
+    return rewriter.notifyMatchFailure(op, "unsupported TensorView base");
   SmallVector<Value> validLengths;
   Value offset =
       emitViewGeometry(rewriter, loc, info, op.getIndices(), &validLengths);
-  Value gm = emitViewGmTile(rewriter, loc, info, offset);
   Value ub = rewriter.create<memref::AllocOp>(
       loc, makeSpaceMemref(rewriter.getContext(), info.tile, info.elementType,
                            srcSpace));
@@ -738,9 +860,18 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   auto materialize = rewriter.create<bufferization::MaterializeInDestinationOp>(
       loc, op.getSrc(), ub);
   materialize->setAttr("writable", rewriter.getUnitAttr());
-  Value gmSub = emitPrefixSubview(rewriter, loc, gm, validLengths);
-  Value ubSub = emitPrefixSubview(rewriter, loc, ub, validLengths);
-  rewriter.create<hivm::StoreOp>(loc, TypeRange{}, ubSub, gmSub);
+  Value nonEmpty = emitAllPositive(rewriter, loc, validLengths);
+  rewriter.create<scf::IfOp>(
+      loc, nonEmpty,
+      [&](OpBuilder &nested, Location nestedLoc) {
+        Value gm = emitViewGmTile(nested, nestedLoc, info, offset);
+        Value gmSub =
+            emitPrefixSubview(nested, nestedLoc, gm, validLengths);
+        Value ubSub =
+            emitPrefixSubview(nested, nestedLoc, ub, validLengths);
+        nested.create<hivm::StoreOp>(nestedLoc, TypeRange{}, ubSub, gmSub);
+        nested.create<scf::YieldOp>(nestedLoc);
+      });
   rewriter.eraseOp(op);
   return success();
 }
@@ -921,7 +1052,9 @@ static std::optional<hivm::AddressSpace> getEndpointAddressSpace(Value value) {
     return std::nullopt;
   }
   if (auto view = dyn_cast<tv::TensorViewType>(ty))
-    return hivm::AddressSpace::GM;
+    return view.getEncoding() ? std::nullopt
+                              : std::optional<hivm::AddressSpace>(
+                                    hivm::AddressSpace::GM);
   if (auto buf = dyn_cast<tile::BufType>(ty)) {
     switch (buf.getMemorySpace()) {
     case tile::MemorySpace::GM:
@@ -1072,37 +1205,69 @@ static hivm::AtomicKindAttr mapAtomic(tile::AtomicKind kind, MLIRContext *ctx) {
   llvm_unreachable("unknown CommonIR atomic kind");
 }
 
-static hivm::FixpipeDMAModeAttr deriveFixpipeDmaMode(Value src, Value dst,
-                                                     MLIRContext *ctx) {
+static FailureOr<hivm::FixpipeDMAModeAttr>
+deriveFixpipeDmaMode(Value src, Value dst, tile::CopyOp op, MLIRContext *ctx) {
   auto dstShape = getEndpointShape(dst);
-  if (!dstShape)
-    return {};
+  if (!dstShape) {
+    op.emitOpError("cannot derive fixpipe dma_mode without a destination "
+                   "shape; provide an explicit dma_mode");
+    return failure();
+  }
+  auto allStaticPositive = [](ArrayRef<int64_t> shape) {
+    return llvm::none_of(shape, [](int64_t dim) {
+      return ShapedType::isDynamic(dim) || dim <= 0;
+    });
+  };
   if (dstShape->size() == 4)
-    return hivm::FixpipeDMAModeAttr::get(ctx,
-                                         hivm::FixpipeDMAMode::NZ2NZ);
-  if (dstShape->size() == 2) {
-    auto srcShape = getEndpointShape(src);
-    if (srcShape) {
-      SmallVector<int64_t> logical;
-      if (srcShape->size() == 2)
-        logical = *srcShape;
-      else if (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
-               (*srcShape)[3] == 16)
-        logical = {(*srcShape)[1] * (*srcShape)[2],
-                   (*srcShape)[0] * (*srcShape)[3]};
-      if (logical.size() == 2) {
-        if (*dstShape == SmallVector<int64_t>{logical[0], logical[1]})
-          return hivm::FixpipeDMAModeAttr::get(
-              ctx, hivm::FixpipeDMAMode::NZ2ND);
-        if (logical[0] != logical[1] &&
-            *dstShape == SmallVector<int64_t>{logical[1], logical[0]})
-          return hivm::FixpipeDMAModeAttr::get(
-              ctx, hivm::FixpipeDMAMode::NZ2DN);
-      }
+    return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2NZ);
+  if (dstShape->size() != 2) {
+    op.emitOpError("fixpipe destination must have rank 2 or rank 4");
+    return failure();
+  }
+  if (!llvm::none_of(*dstShape, [](int64_t dim) {
+        return ShapedType::isDynamic(dim);
+      })) {
+    op.emitOpError("cannot derive fixpipe dma_mode from a dynamic destination "
+                   "shape; provide an explicit dma_mode");
+    return failure();
+  }
+  auto srcShape = getEndpointShape(src);
+  if (!srcShape || llvm::any_of(*srcShape, [](int64_t dim) {
+        return ShapedType::isDynamic(dim);
+      })) {
+    op.emitOpError("cannot derive fixpipe dma_mode because the L0C source "
+                   "logical shape is unavailable; provide an explicit "
+                   "dma_mode");
+    return failure();
+  }
+  SmallVector<int64_t> logical;
+  if (srcShape->size() == 2) {
+    logical.assign(srcShape->begin(), srcShape->end());
+  } else if (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
+             (*srcShape)[3] == 16) {
+    logical = {(*srcShape)[1] * (*srcShape)[2],
+               (*srcShape)[0] * (*srcShape)[3]};
+  } else {
+    op.emitOpError("cannot derive fixpipe dma_mode because the L0C source "
+                   "logical shape is unavailable; provide an explicit "
+                   "dma_mode");
+    return failure();
+  }
+  if (*dstShape == SmallVector<int64_t>{logical[0], logical[1]}) {
+    if (logical[0] == logical[1]) {
+      op.emitOpError("square rank-2 fixpipe destination is ambiguous between "
+                     "NZ2ND and NZ2DN; provide an explicit dma_mode");
+      return failure();
     }
     return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2ND);
   }
-  return {};
+  if (logical[0] != logical[1] &&
+      *dstShape == SmallVector<int64_t>{logical[1], logical[0]})
+    return hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2DN);
+  op.emitOpError("cannot derive fixpipe dma_mode: destination shape matches "
+                 "neither the source logical [M,N] nor non-square [N,M]; "
+                 "provide an explicit dma_mode");
+  return failure();
 }
 
 static hivm::FixpipePreQuantModeAttr
@@ -1166,14 +1331,25 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
       return success();
     }
 
+    auto hasEncodedView = [](Value value) {
+      auto viewTy = dyn_cast<tv::TensorViewType>(value.getType());
+      return viewTy && viewTy.getEncoding();
+    };
+    if (hasEncodedView(src) || hasEncodedView(dst))
+      return op.emitOpError("tile.copy endpoints must be base unencoded "
+                            "tensor_views; encoded views are only supported "
+                            "by tile.load/tile.store");
     auto srcSpace = getEndpointAddressSpace(src);
     auto dstSpace = getEndpointAddressSpace(dst);
     if (!srcSpace || !dstSpace)
       return op.emitOpError("tile.copy endpoints must be local buffers, a base "
                             "tensor_view, or legacy pointers");
 
-    Value srcMem = getAsMemRef(src, rewriter);
-    Value dstMem = getAsMemRef(dst, rewriter);
+    Value srcMem = materializeDmaEndpoint(src, rewriter);
+    Value dstMem = materializeDmaEndpoint(dst, rewriter);
+    if (!srcMem || !dstMem)
+      return op.emitOpError("tile.copy endpoints could not be materialized "
+                            "as memrefs");
     Location loc = op.getLoc();
     MLIRContext *ctx = op.getContext();
 
@@ -1271,6 +1447,18 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
     if (*srcSpace == hivm::AddressSpace::L1 &&
         (*dstSpace == hivm::AddressSpace::L0A ||
          *dstSpace == hivm::AddressSpace::L0B)) {
+      auto isL12L0Shape = [](MemRefType type) {
+        if (!type || !type.hasStaticShape() ||
+            (type.getRank() != 2 && type.getRank() != 4))
+          return false;
+        return llvm::all_of(type.getShape(),
+                            [](int64_t dim) { return dim > 0; });
+      };
+      auto srcTy = dyn_cast<MemRefType>(srcMem.getType());
+      auto dstTy = dyn_cast<MemRefType>(dstMem.getType());
+      if (!isL12L0Shape(srcTy) || !isL12L0Shape(dstTy))
+        return op.emitOpError("L1->L0A/B requires static positive rank-2 or "
+                              "rank-4 source and destination memrefs");
       bool transposed = static_cast<bool>(op.getTransposeAttr());
       rewriter.create<hivm::L12L0Op>(loc, srcMem, dstMem, transposed);
       return finish();
@@ -1300,12 +1488,14 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
          *dstSpace == hivm::AddressSpace::L1)) {
       auto fp = op.getFixpipeAttr();
       hivm::FixpipeDMAModeAttr dmaMode;
-      if (fp && fp.getDmaMode())
+      if (fp && fp.getDmaMode()) {
         dmaMode = mapDmaMode(fp.getDmaMode().getValue(), ctx);
-      else
-        dmaMode = deriveFixpipeDmaMode(src, dst, ctx);
-      if (!dmaMode)
-        return op.emitOpError("cannot derive dma_mode for fixpipe destination");
+      } else {
+        auto derived = deriveFixpipeDmaMode(src, dst, op, ctx);
+        if (failed(derived))
+          return failure();
+        dmaMode = *derived;
+      }
 
       Value quantScale = op.getQuantScale();
       hivm::FixpipePreQuantModeAttr preQuant;
@@ -1858,6 +2048,24 @@ mlir::triton::createCommonIRTvPtrLegalizePass() {
   return std::make_unique<CommonIRTvPtrLegalizePass>();
 }
 
+static void eraseDeadTensorViewOps(ModuleOp module) {
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<Operation *> dead;
+    module.walk([&](Operation *op) {
+      if ((isa<tv::MakeTensorViewOp, tv::MakePartitionViewOp,
+               tv::MakeStridedViewOp, tv::MakeGatherScatterViewOp>(op)) &&
+          op->use_empty())
+        dead.push_back(op);
+    });
+    for (Operation *op : dead) {
+      op->erase();
+      changed = true;
+    }
+  }
+}
+
 // =============================================================================
 // Pass
 // =============================================================================
@@ -1908,6 +2116,7 @@ void CommonIRToHIVMPass::runOnOperation() {
   APPLY_REWRITE_PATTERN(TilePipeBarrierToHIVM);
   APPLY_REWRITE_PATTERN(TileCubeWaitToHIVM);
   APPLY_REWRITE_PATTERN(TileGmOffsetToHIVM);
+  eraseDeadTensorViewOps(module);
 
   // Step N: After all tile ops are lowered, convert !tile.buf types remaining
   // in tt.func signatures and tt.call ops (these arise when tile.alloc results

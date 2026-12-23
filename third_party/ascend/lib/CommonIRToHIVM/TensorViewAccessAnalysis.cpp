@@ -699,10 +699,15 @@ analyzeGatherScatterAccess(const TensorViewAccessInfo &view,
     if (sparse != tensorIndex)
       return failure();
 
-    if (sparse)
+    if (sparse) {
+      auto idxTy = cast<RankedTensorType>(indices[d].getType());
+      if (idxTy.getRank() != 1 || !idxTy.hasStaticShape() ||
+          idxTy.getDimSize(0) != view.tile[d])
+        return failure();
       result.sparseDims.push_back(d);
-    else
+    } else {
       result.denseDims.push_back(d);
+    }
   }
 
   auto payload = analyzeDensePayload(view);

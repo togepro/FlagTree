@@ -59,12 +59,21 @@ class tensor_view_type(tl.base_type):
 
     def mangle(self) -> str:
         encoding = "B" if self.view_kind is None else self.view_kind.upper()
+
+        def format_extents(extents):
+            return "_".join("?" if value is None else str(value)
+                            for value in extents)
+
         tile = "x".join(str(value) for value in self.tile)
         traversal = "x".join(str(value) for value in self.traversal_strides)
         sparse = "x".join(str(value) for value in self.sparse_dims)
         padding = self.padding_value.upper().replace("-", "N")
         check = "C" if self.bounds_check else "N"
-        return f"TV{self.element_ty.mangle()}R{self.rank}K{encoding}T{tile}V{traversal}S{sparse}P{padding}{check}"
+        shape = format_extents(self.shape)
+        strides = format_extents(self.strides)
+        return (f"TV{self.element_ty.mangle()}R{self.rank}K{encoding}T{tile}"
+                f"V{traversal}S{sparse}P{padding}{check}H{len(self.shape)}_"
+                f"{shape}W{len(self.strides)}_{strides}")
 
 
 class tensor_view(tl.base_value):

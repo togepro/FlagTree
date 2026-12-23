@@ -214,11 +214,14 @@ def k_l0c_gm(a, dst):
 def test_gm_tensor_view_dma_endpoints():
     gm_ub = lower_to_hivm(k_gm_ub, {"src": "*fp32", "dst": "*fp32"})
     assert "hivm.hir.load" in gm_ub
-    assert "tv.make_tensor_view" in gm_ub
+    assert "tv.make_tensor_view" not in gm_ub
+    assert "memref.reinterpret_cast" in gm_ub
     ub_gm = lower_to_hivm(k_ub_gm, {"src": "*fp32", "dst": "*fp32"})
     assert "hivm.hir.store" in ub_gm
+    assert "tv.make_tensor_view" not in ub_gm
     l0c_gm = lower_to_hivm(k_l0c_gm, {"a": "*fp32", "dst": "*fp32"})
     assert "hivm.hir.fixpipe" in l0c_gm
+    assert "tv.make_tensor_view" not in l0c_gm
     assert "dma_mode = #hivm.dma_mode<nz2nd>" in l0c_gm
 
 
@@ -263,3 +266,106 @@ def k_bad_strides_rank(src):
 def test_tensor_view_validation(kernel, message):
     with pytest.raises(Exception, match=message):
         compile_to_ttir(kernel, {"src": "*fp32"})
+
+
+@triton.jit
+def k_scalar_extents_and_index(src, dst):
+    src_v = tle.make_partition_view(src, shape=64, strides=1, tile=16)
+    dst_v = tle.make_partition_view(dst, shape=64, strides=1, tile=16)
+    val = tle.tile_load(src_v, index=0)
+    tle.tile_store(dst_v, value=val, index=0)
+
+
+@triton.jit
+def k_scalar_base_view(src):
+    view = tle.make_tensor_view(src, shape=64, strides=1)
+    ub = tle.dsa.alloc((64,), tl.float32, tle.dsa.ascend.UB)
+    tle.dsa.copy(view, ub)
+
+
+def test_scalar_constexpr_extents_strides_and_index():
+    sig = {"src": "*fp32", "dst": "*fp32"}
+    mlir = lower_to_hivm(k_scalar_extents_and_index, sig)
+    assert "hivm.hir.load" in mlir and "hivm.hir.store" in mlir
+    base = lower_to_hivm(k_scalar_base_view, {"src": "*fp32"})
+    assert "hivm.hir.load" in base
+    assert "tv.make_tensor_view" not in base
+
+
+@triton.jit
+def k_negative_dense_index(src, dst):
+    src_v = tle.make_partition_view(src, shape=[64], strides=[1], tile=[16])
+    dst_v = tle.make_partition_view(dst, shape=[64], strides=[1], tile=[16])
+    val = tle.tile_load(src_v, index=(-1,))
+    tle.tile_store(dst_v, value=val, index=(0,))
+
+
+def test_negative_dense_index_is_bounds_guarded():
+    mlir = lower_to_hivm(k_negative_dense_index, {"src": "*fp32", "dst": "*fp32"})
+    assert "scf.if %false" in mlir
+    assert "hivm.hir.load" in mlir
+
+
+@triton.jit
+def k_zero_dense_store(src, dst):
+    src_v = tle.make_partition_view(src, shape=[8], strides=[1], tile=[16])
+    dst_v = tle.make_partition_view(dst, shape=[8], strides=[1], tile=[16])
+    val = tle.tile_load(src_v, index=(0,))
+    tle.tile_store(dst_v, value=val, index=(1,))
+
+
+def test_zero_length_dense_store_is_guarded():
+    mlir = lower_to_hivm(k_zero_dense_store, {"src": "*fp32", "dst": "*fp32"})
+    assert "hivm.hir.store" in mlir
+    assert "scf.if" in mlir
+
+
+@triton.jit
+def k_zero_payload_gather(src, idx_ptr, dst):
+    idx = tl.load(idx_ptr + tl.arange(0, 4))
+    src_v = tle.make_gather_scatter_view(src, shape=[16, 8], strides=[8, 1], tile=[4, 8],
+                                         sparse_dim=[0], bounds_check=True)
+    dst_v = tle.make_partition_view(dst, shape=[4, 8], strides=[8, 1], tile=[4, 8])
+    val = tle.tile_load(src_v, index=(idx, 1))
+    tle.tile_store(dst_v, value=val, index=(0, 0))
+
+
+@triton.jit
+def k_zero_payload_scatter(src, idx_ptr, dst):
+    idx = tl.load(idx_ptr + tl.arange(0, 4))
+    src_v = tle.make_partition_view(src, shape=[4, 8], strides=[8, 1], tile=[4, 8])
+    dst_v = tle.make_gather_scatter_view(dst, shape=[16, 8], strides=[8, 1], tile=[4, 8],
+                                         sparse_dim=[0], bounds_check=True)
+    val = tle.tile_load(src_v, index=(0, 0))
+    tle.tile_store(dst_v, value=val, index=(idx, 1))
+
+
+def test_zero_length_payload_dma_is_guarded():
+    sig = {"src": "*fp32", "idx_ptr": "*i32", "dst": "*fp32"}
+    gather = lower_to_hivm(k_zero_payload_gather, sig)
+    assert "hivm.hir.load" in gather
+    scatter = lower_to_hivm(k_zero_payload_scatter, sig)
+    assert "hivm.hir.store" in scatter
+
+
+@triton.jit
+def k_bad_sparse_length(src, idx_ptr):
+    idx = tl.load(idx_ptr + tl.arange(0, 8))
+    view = tle.make_gather_scatter_view(src, shape=[16], strides=[1], tile=[4], sparse_dim=[0])
+    tle.tile_load(view, index=(idx,))
+
+
+def test_bad_sparse_index_length_rejected():
+    with pytest.raises(Exception, match=r"static shape \[4\]"):
+        compile_to_ttir(k_bad_sparse_length, {"src": "*fp32", "idx_ptr": "*i32"})
+
+
+def test_tensor_view_mangle_includes_static_geometry():
+    from triton.experimental.tle.language.tile import tensor_view_type
+    a = tensor_view_type(tl.float32, 2, shape=(16, 32), strides=(32, 1))
+    b = tensor_view_type(tl.float32, 2, shape=(32, 16), strides=(16, 1))
+    c = tensor_view_type(tl.float32, 2, shape=(16, 32), strides=(32, 2))
+    d = tensor_view_type(tl.float32, 2, shape=(16, 32), strides=(32, 1))
+    assert a.mangle() == d.mangle()
+    assert a.mangle() != b.mangle()
+    assert a.mangle() != c.mangle()

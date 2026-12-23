@@ -344,7 +344,7 @@ GM→UB 上设置 `split_channels`）。额外规则：
 | route / engine / pipe | `(src.space, dst.space)`，GM `tv.tensor_view` 计为 GM；pipe 由 HIVM op 固定（§1.1） |
 | tile extent | 本地 buffer shape 与 GM `tv.tensor_view` shape 按逻辑一致比较 |
 | `dma_mode`（fixpipe） | 显式 `params.dma_mode` 优先；否则目标 rank 4 fractal → `NZ2NZ`；目标 rank 2 且 shape 为 `src.logical[M,N]` → `NZ2ND`；目标 rank 2 且 shape 为 `[N,M]` 且非方阵 → `NZ2DN`；方阵/有歧义/无法取得源逻辑 shape → 报错（要求显式覆盖） |
-| `pre_quant`（fixpipe） | dtype 对 + 是否提供 `quant_scale`。无 scale：f32→f16 `F322F16`、f32→bf16 `F322BF16`、i32→i8 `S322I8`；直接转换 pair 用 `NO_QUANT`（同 dtype、f32→i8/u8、i32→u8/f16）；其它 pair 保留 `NO_QUANT` 由后端 capability 判定。带 `quant_scale`：f32→f16 `QF322F16_PRE`、f32→bf16 `QF322BF16_PRE`、f32→f32 `QF322F32_PRE`；其它 pair 报错（v1 限制）。C310 profile 中 `QF322BF16_PRE` 仅 GM |
+| `pre_quant`（fixpipe） | dtype 对 + 是否提供 `quant_scale`。无 scale：f32→f16 `F322F16`、f32→bf16 `F322BF16`、i32→i8 `S322I8`；直接转换 pair 用 `NO_QUANT` 并镜像 HIVM 契约（f32→f32、i32→i32/i16/f16/u8、f32→i8/u8）；其它 pair 由前端和 verifier 拒绝。带 `quant_scale`：f32→f16 `QF322F16_PRE`、f32→bf16 `QF322BF16_PRE`、f32→f32 `QF322F32_PRE`；其它 pair 报错且 `QF*` 必须带 scale 操作数（v1 限制）。C310 profile 中 `QF322BF16_PRE` 仅 GM |
 | `bias_len`（l12bt） | `params.bias_len` 为 `None` 时取静态 `src.shape[-1]`；v1 必须编译期静态（runtime 拒绝） |
 | `is_transposed`（l12l0） | 仅 `params.transpose`（默认 false）；不做自动 mirrored-shape 推导 |
 | `is_transposed`（load_scale） | 恒为 false（唯一支持值） |
@@ -466,23 +466,25 @@ def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
 
 #### 4.2.1 `tile.copy` 操作数/parser 的具体 schema 与兼容性
 
-* 给 `CopyOp` 增加 `AttrSizedOperandSegments`。操作数分段顺序为
-  `[predication（变长 TT_Tensor），quant_scale（可选 AnyFloat/f32）]`；只有
-  `predication` 的现有通用/masked IR 必须保持解析和打印不变。
+* `CopyOp` 使用单个未分段的尾部变长操作数组合（`extra`），而不是
+  `AttrSizedOperandSegments`，从而保持已有 generic 两操作数 `"tile.copy"` IR 无需
+  `operandSegmentSizes` 也可解析/验证。predication 操作数为 ranked tensor，尾部可选
+  `f32` 操作数是 fixpipe `quant_scale`；`getPredication()` / `getQuantScale()` 从该组切分，
+  `getMask()` / `getOther()` 语义不变。
 * 自定义 parser/printer 保持现有 `src -> dst` 形式和 `mask`/`other` predication 形式；
-  另外为 fixpipe 路由接受/打印可选的 `quant_scale(%q : f32)` 组。Builder 总是填充
-  `operandSegmentSizes`；`getMask()`/`getOther()` 读 predication 段，新增
-  `getQuantScale()` 读可选操作数。
+  另外为 fixpipe 路由接受/打印可选的 `quant_scale(%q : f32)` 组。Parser 先将属性读入
+  `NamedAttrList`，再通过生成的 `setPropertiesFromAttr` 校验 inherent 属性（非法枚举/类型/
+  unit 值给出 parser 诊断），保留 discardable 属性，并拒绝重复的 `#tile.fixpipe` 参数键。
 * v1 中 `bias_len` 是 `i64` 静态属性（不是操作数）；`dma_mode` 放在
   `#tile.fixpipe<dma_mode=...>` 内。
-* CommonIRToHIVM pass 当前的 guard 会拒绝操作数多于两个的 `tile.copy`
-  （`op->getNumOperands() == 2`）。要改为显式检查 `getPredication()` /
-  `getQuantScale()`，避免合法的 fixpipe `quant_scale` 操作数被误报为 masked copy。
+* CommonIRToHIVM pass 显式检查 `getPredication()` / `getQuantScale()`，避免合法的
+  fixpipe `quant_scale` 操作数被误报为 masked copy。
 * Verifier gating：严格路由/dtype/shape 校验只对 Ascend DMA 端点（本地 `!tile.buf`
-  空间 + base unencoded GM `!tv.tensor_view`，且无旧 pointer/predication）生效。现有
-  通用/masked CUDA 风格 `tile.copy` 和旧 pointer 路径保持原有校验；在旧 pointer 路径上
-  带 DMA 专用属性/操作数（`fixpipe`、`mx_scale`、`cache_policy`、`atomic`、`bias_len`、
-  `quant_scale` 等）会被拒绝。
+  空间 + base unencoded GM `!tv.tensor_view`，且无旧 pointer/predication）生效。任何
+  encoded `!tv.tensor_view` 端点都会被 verifier、Python 前端和 lowering 明确拒绝。
+  非 Ascend 空间上的通用/masked CUDA 风格 `tile.copy` 和旧 pointer 路径保持原有校验；
+  在旧 pointer 路径上带 DMA 专用属性/操作数（`fixpipe`、`mx_scale`、`cache_policy`、
+  `atomic`、`bias_len`、`quant_scale` 等）会被拒绝。
 
 ### 4.3 verifier 规则（在 `CopyOp::verify`）
 
@@ -592,8 +594,11 @@ HIVM:      hivm-infer-data-layout  → fractal shape、zN/nZ、插入 nd2nz/conv
 要点：
 
 * `getAsMemRef` 用 `mapMemSpaceToHIVM` 转换 `!tile.buf`。base `tv.tensor_view` GM 操作数
-  通过共享的 TensorView 指针合法化（`commonir-tv-ptr-legalize` / reinterpret cast）转为
-  GM memref，不引入第二条指针视图路径；确保该步骤先于 `TileCopyToHIVM`。
+  通过共享的 TensorView 指针合法化（`commonir-tv-ptr-legalize`）处理；其运行期 sizes/strides
+  用 `memref.reinterpret_cast` 物化为具体 GM memref，随后清理已死的 `tv.make_*_view` op。
+  encoded 视图会被明确拒绝，而不是当作 dense GM 视图处理。
+* dense/payload DMA lowering 对空传输使用 `scf.if`（所有有效长度为正）保护，并对负 block
+  index 做边界检查，使越界 tile 走 padding/skip，而不是发出负偏移或零长度 HIVM DMA。
 * 给 `mapMemSpaceToHIVM` 补上 `BT`/`FB`（`BiasBUF`/`FixBUF`），并在 `ascend_ir.cc` /
   `tle_ir.cc` 暴露；v1 不通过 `tile.alloc` 分配 GM/BT/FB（BT/FB 分配 lowering 未验证；
   测试可用显式 buffer 参数/视图）。

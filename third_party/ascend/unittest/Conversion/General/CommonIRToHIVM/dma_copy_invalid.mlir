@@ -72,3 +72,146 @@ func.func @unsupported_route(%a: !tile.buf<[64], f32, ub>, %b: !tile.buf<[64], f
   tile.copy %a -> %b : !tile.buf<[64], f32, ub>, !tile.buf<[64], f32, l0c>
   return
 }
+
+
+// -----
+
+func.func @invalid_cache_policy_attr(%v: !tv.tensor_view<64xf32, strides=[1]>, %b: !tile.buf<[64], f32, ub>) {
+  // expected-error@+1 {{Invalid attribute `cache_policy` in property conversion}}
+  tile.copy %v -> %b {cache_policy = 5 : i64} : !tv.tensor_view<64xf32, strides=[1]>, !tile.buf<[64], f32, ub>
+  return
+}
+
+// -----
+
+func.func @invalid_transpose_attr(%v: !tv.tensor_view<64xf32, strides=[1]>, %b: !tile.buf<[64], f32, ub>) {
+  // expected-error@+1 {{Invalid attribute `transpose` in property conversion}}
+  tile.copy %v -> %b {transpose = true} : !tv.tensor_view<64xf32, strides=[1]>, !tile.buf<[64], f32, ub>
+  return
+}
+
+// -----
+
+func.func @duplicate_fixpipe_param(%a: !tile.buf<[1, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], f16, ub>) {
+  // expected-error@+1 {{duplicate fixpipe parameter 'dma_mode'}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd, dma_mode = nz2nz>}
+    : !tile.buf<[1, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], f16, ub>
+  return
+}
+
+// -----
+
+func.func @encoded_source_view(%v: !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, %b: !tile.buf<[16], f32, ub>) {
+  // expected-error@+1 {{DMA copy source tensor_view must be a base unencoded view}}
+  tile.copy %v -> %b : !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>, !tile.buf<[16], f32, ub>
+  return
+}
+
+// -----
+
+func.func @encoded_destination_view(%a: !tile.buf<[16], f32, ub>, %v: !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>) {
+  // expected-error@+1 {{DMA copy destination tensor_view must be a base unencoded view}}
+  tile.copy %a -> %v : !tile.buf<[16], f32, ub>, !tv.tensor_view<64xf32, strides=[1], #tv.partition_view<tile = [16], dim_map = [0], padding_value = zero>>
+  return
+}
+
+// -----
+
+func.func @gm_ub_shape_mismatch(%v: !tv.tensor_view<128xf32, strides=[1]>, %b: !tile.buf<[64], f32, ub>) {
+  // expected-error@+1 {{source and destination shapes must match for gm -> ub}}
+  tile.copy %v -> %b : !tv.tensor_view<128xf32, strides=[1]>, !tile.buf<[64], f32, ub>
+  return
+}
+
+// -----
+
+func.func @l1_l0_rank_contract(%a: !tile.buf<[64], f16, l1>, %b: !tile.buf<[16], f16, l0a>) {
+  // expected-error@+1 {{L1->L0A/B requires static positive rank-2 or rank-4 source and destination shapes}}
+  tile.copy %a -> %b : !tile.buf<[64], f16, l1>, !tile.buf<[16], f16, l0a>
+  return
+}
+
+// -----
+
+func.func @l1_bt_dtype_contract(%a: !tile.buf<[64], i32, l1>, %b: !tile.buf<[64], f32, bt>) {
+  // expected-error@+1 {{L1->BT requires f16/bf16/f32->f32 or i32->i32 element types}}
+  tile.copy %a -> %b {bias_len = 32 : i64} : !tile.buf<[64], i32, l1>, !tile.buf<[64], f32, bt>
+  return
+}
+
+// -----
+
+func.func @l0c_fixpipe_bad_dtype(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], i32, ub>) {
+  // expected-error@+1 {{unsupported fixpipe source/destination dtype pair}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd>}
+    : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], i32, ub>
+  return
+}
+
+// -----
+
+func.func @l0c_fixpipe_pre_quant_mismatch(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], f32, ub>) {
+  // expected-error@+1 {{fixpipe pre_quant mode is incompatible with source and destination element types}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd, pre_quant = qf322f16_pre>}
+    : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], f32, ub>
+  return
+}
+
+// -----
+
+func.func @l0c_fixpipe_qf_without_scale(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], f16, ub>) {
+  // expected-error@+1 {{QF* pre_quant modes require a quant_scale operand}}
+  tile.copy %a -> %b {fixpipe = #tile.fixpipe<dma_mode = nz2nd, pre_quant = qf322f16_pre>}
+    : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], f16, ub>
+  return
+}
+
+// -----
+
+func.func @l0c_fixpipe_square_ambiguous(%a: !tile.buf<[1, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 16], f16, ub>) {
+  // expected-error@+1 {{square rank-2 fixpipe destination is ambiguous between NZ2ND and NZ2DN}}
+  tile.copy %a -> %b : !tile.buf<[1, 1, 16, 16], f32, l0c>, !tile.buf<[16, 16], f16, ub>
+  return
+}
+
+// -----
+
+func.func @l0c_fixpipe_shape_mismatch(%a: !tile.buf<[1, 1, 16, 16], f32, l0c>, %b: !tile.buf<[8, 32], f16, ub>) {
+  // expected-error@+1 {{cannot derive fixpipe dma_mode: destination shape matches neither the source logical [M,N] nor non-square [N,M]}}
+  tile.copy %a -> %b : !tile.buf<[1, 1, 16, 16], f32, l0c>, !tile.buf<[8, 32], f16, ub>
+  return
+}
+
+// -----
+
+func.func @gm_l1_mx_scale_bad_dtype(%v: !tv.tensor_view<32x8xf32, strides=[8, 1]>, %l1: !tile.buf<[2, 2, 16, 2], f32, l1>) {
+  // expected-error@+1 {{mx_scale requires int8 or uint8 source and destination element types}}
+  tile.copy %v -> %l1 {mx_scale = unit} : !tv.tensor_view<32x8xf32, strides=[8, 1]>, !tile.buf<[2, 2, 16, 2], f32, l1>
+  return
+}
+
+// -----
+
+func.func @gm_l1_mx_scale_bad_shape(%v: !tv.tensor_view<32x8xi8, strides=[8, 1]>, %l1: !tile.buf<[2, 2, 16, 4], i8, l1>) {
+  // expected-error@+1 {{mx_scale destination fractal shape must end in 16x2}}
+  tile.copy %v -> %l1 {mx_scale = unit} : !tv.tensor_view<32x8xi8, strides=[8, 1]>, !tile.buf<[2, 2, 16, 4], i8, l1>
+  return
+}
+
+
+// -----
+
+func.func @l1_l0_rank3_contract(%a: !tile.buf<[1, 16, 16], f16, l1>, %b: !tile.buf<[16, 16], f16, l0a>) {
+  // expected-error@+1 {{L1->L0A/B requires static positive rank-2 or rank-4 source and destination shapes}}
+  tile.copy %a -> %b : !tile.buf<[1, 16, 16], f16, l1>, !tile.buf<[16, 16], f16, l0a>
+  return
+}
+
+// -----
+
+func.func @quant_scale_without_fixpipe(%a: !tile.buf<[2, 1, 16, 16], f32, l0c>, %b: !tile.buf<[16, 32], f16, ub>, %q: f32) {
+  // expected-error@+1 {{quant_scale requires fixpipe pre_quant metadata}}
+  tile.copy %a -> %b quant_scale(%q : f32)
+    : !tile.buf<[2, 1, 16, 16], f32, l0c>, !tile.buf<[16, 32], f16, ub>
+  return
+}

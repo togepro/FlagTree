@@ -35,7 +35,8 @@ constexpr unsigned kIntegerAttrBitWidth = 64;
 #ifdef __TLE_DSA__
 // Convert an address-space attribute to a CommonIR MemorySpace enum. The DSA
 // layer passes a hivm::AddressSpaceAttr (from ascend's get_target_attribute);
-// decode it so buffers carry their real space (L1/L0A/...). Falls back to UB.
+// decode it so buffers carry their real space (L1/L0A/...). Unknown
+// spaces are rejected instead of silently becoming UB.
 static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
   using MS = mlir::triton::tile::MemorySpace;
 #ifndef __LLVM_MAJOR_VERSION_22_COMPATIBLE__
@@ -58,7 +59,7 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
     case mlir::hivm::AddressSpace::FixBUF:
       return MS::FB;
     default:
-      return MS::UB;
+      throw std::invalid_argument("unsupported HIVM address space attribute");
     }
   }
   // Legacy / string-based fallback.
@@ -101,7 +102,7 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
     case mlir::hivm::AddressSpace::FixBUF:
       return MS::FB;
     default:
-      return MS::UB;
+      throw std::invalid_argument("unsupported HIVM address space attribute");
     }
   }
   // Legacy / string-based fallback.
@@ -125,12 +126,12 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::FB;
   }
 #endif
-  return MS::UB;
+  throw std::invalid_argument("unsupported address space attribute");
 }
 
 // Build a CommonIR MemorySpaceAttr from a Python-supplied address-space
 // attribute. A null attribute yields a null MemorySpaceAttr, which the
-// lowering treats as UB.
+// lowering treats as UB; a non-null unknown attribute throws.
 static mlir::triton::tile::MemorySpaceAttr
 makeMemSpaceAttr(TritonOpBuilder &self, Attribute attr) {
   if (!attr)

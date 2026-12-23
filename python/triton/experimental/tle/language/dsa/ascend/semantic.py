@@ -376,6 +376,10 @@ from ...tile import tensor_view as _tensor_view
 _UNBOUNDED_EXTENT = 2**63 - 1
 
 
+def _unwrap_outer_constexpr(value):
+    return value.value if isinstance(value, tl.constexpr) else value
+
+
 def _convert_extent_to_ir(elem, builder):
     """Convert one `shape`/`strides` entry to an i64 IR Value."""
     elem = tl._unwrap_if_constexpr(elem)
@@ -389,12 +393,14 @@ def _convert_extent_to_ir(elem, builder):
 
 
 def _convert_extents_to_ir(list_like, builder):
+    list_like = _unwrap_outer_constexpr(list_like)
     if hasattr(list_like, "__iter__"):
         return [_convert_extent_to_ir(elem, builder) for elem in list_like]
     return [_convert_extent_to_ir(list_like, builder)]
 
 
 def _tv_static_extents(list_like):
+    list_like = _unwrap_outer_constexpr(list_like)
     values = list(list_like) if hasattr(list_like, "__iter__") else [list_like]
     out = []
     for value in values:
@@ -407,7 +413,7 @@ def _tv_static_extents(list_like):
 
 
 def _tv_constants(values, name, expected_length=None):
-    values = tl._unwrap_if_constexpr(values)
+    values = _unwrap_outer_constexpr(values)
     values = list(values) if hasattr(values, "__iter__") else [values]
     values = [tl._unwrap_if_constexpr(value) for value in values]
     if expected_length is not None and len(values) != expected_length:
@@ -471,6 +477,7 @@ def make_strided_view(base, shape, strides, tile, traversal_strides, padding_val
 
 
 def _gather_scatter_shape(shape, sparse_dims, bounds_check):
+    shape = _unwrap_outer_constexpr(shape)
     shape = list(shape) if hasattr(shape, "__iter__") else [shape]
     resolved = []
     for dim, extent in enumerate(shape):
@@ -517,8 +524,26 @@ def _prepare_tv_indices(view, index, builder):
     tile = list(view.tile)
     rank = len(tile)
     assert rank > 0, "tensor_view has no encoding; use `make_partition_view` first"
-    idx = list(index)
+    index = _unwrap_outer_constexpr(index)
+    idx = list(index) if hasattr(index, "__iter__") else [index]
     assert len(idx) == rank, f"Expected {rank} entries in `index`, got {len(idx)}"
+    sparse_dims = getattr(view.type, "sparse_dims", ())
+    for dim, entry in enumerate(idx):
+        if dim not in sparse_dims:
+            continue
+        entry = tl._unwrap_if_constexpr(entry)
+        if not isinstance(entry, tl.tensor):
+            raise ValueError(f"Expected a tensor index for sparse dimension {dim}")
+        shape = entry.shape
+        if not isinstance(shape, (tl.tuple, tuple, list)) or len(shape) != 1:
+            raise ValueError(
+                f"Sparse index for dimension {dim} must be a rank-1 tensor of "
+                f"length {tile[dim]}, got shape {shape}")
+        length = tl._unwrap_if_constexpr(shape[0])
+        if not isinstance(length, int) or isinstance(length, bool) or length != tile[dim]:
+            raise ValueError(
+                f"Sparse index for dimension {dim} must have static shape "
+                f"[{tile[dim]}], got {shape}")
     return [_convert_index_to_ir(i, builder) for i in idx], tile
 
 
