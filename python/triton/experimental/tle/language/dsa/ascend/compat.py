@@ -4,10 +4,13 @@ import triton.language.core as tl
 from triton.language.core import (_unwrap_if_constexpr, tensor, constexpr)
 
 from typing import List, TypeVar
+import warnings
 from functools import wraps
 
 from . import semantic as tle_semantic
 from .types import address_space, buffer
+from ...tile import tensor_view, tensor_view_type
+from . import dma as _dma
 
 T = TypeVar("T")
 
@@ -311,17 +314,57 @@ def from_buffer_to_tensor_pointer(src: buffer, _semantic=None) -> tl.tensor:
 
 
 @builtin
-def copy(src, dst, shape, inter_no_alias=None, _semantic=None):
-    """Copy data from `src` to `dst` shaped by `shape`.
+def copy(src, dst, shape=None, inter_no_alias=None, *, params=None, _semantic=None):
+    """Copy data from `src` to `dst`.
 
-    :param inter_no_alias: If True, the copy is annotated as no aliasing between different iterations.
+    For local buffer / base TensorView endpoints this is a route-aware DMA copy
+    driven by ``tle.dsa.ascend.CopyParams``. For legacy pointer/pointer-tensor calls ``shape``
+    keeps the old path. ``inter_no_alias`` may also be set via
+    ``tle.dsa.hint(...)``.
     """
-    assert len(shape) != 0, "Can't deduce copy extents from args"
-
-    shape = _unwrap_if_constexpr(shape)
     if inter_no_alias is None:
         inter_no_alias = _current_hint("inter_no_alias", False)
-    inter_no_alias = _unwrap_if_constexpr(inter_no_alias)
+    inter_no_alias = bool(_unwrap_if_constexpr(inter_no_alias))
+
+    params = _unwrap_if_constexpr(params)
+    src_dma = _dma.is_dma_endpoint(src)
+    dst_dma = _dma.is_dma_endpoint(dst)
+    if ((_dma.is_tensor_view(src) or _dma.is_tensor_view(dst)) and
+            not (src_dma and dst_dma)):
+        raise ValueError(
+            "tle.dsa.copy cannot mix a tensor_view endpoint with a legacy "
+            "pointer/pointer-tensor endpoint")
+    if src_dma and dst_dma:
+        if shape is not None:
+            warnings.warn(
+                "tle.dsa.copy: shape is ignored for buffer/TensorView endpoints; "
+                "the destination view defines the tile",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        attrs = _dma.normalize_copy_params(src, dst, params)
+        quant_scale_handle = None
+        if attrs["quant_scale"] is not None:
+            qs = _unwrap_if_constexpr(attrs["quant_scale"])
+            if isinstance(qs, tl.tensor):
+                qs_tensor = qs
+            else:
+                qs_tensor = _semantic.to_tensor(qs)
+            if qs_tensor.shape:
+                raise ValueError("CopyParams.quant_scale must be a scalar")
+            if qs_tensor.dtype != tl.float32:
+                qs_tensor = _semantic.cast(qs_tensor, tl.float32)
+            quant_scale_handle = qs_tensor.handle
+        tle_semantic.copy_route(src, dst, inter_no_alias, attrs,
+                                quant_scale_handle, _semantic.builder)
+        return
+
+    if params is not None:
+        raise ValueError(
+            "tle.dsa.copy: params/CopyParams require buffer or TensorView endpoints"
+        )
+    assert shape is not None and len(shape) != 0, "Can't deduce copy extents from args"
+    shape = _unwrap_if_constexpr(shape)
     tle_semantic.copy(src, dst, shape, inter_no_alias, _semantic.builder)
 
 
@@ -710,13 +753,51 @@ setattr(workspace, TRITON_BUILTIN, True)
 setattr(workspace, TLE_BUILTIN, True)
 
 
-@tl.builtin
+@builtin
+def make_tensor_view(base, shape, strides, _semantic=None):
+    """Create a base (unencoded) TensorView over a scalar base pointer."""
+    return tle_semantic.make_tensor_view(base, shape, strides, _semantic.builder)
+
+
+@builtin
+def make_partition_view(base, shape, strides, tile, padding_value="zero", _semantic=None):
+    """Create a tiled partition view over a scalar base pointer.
+
+    ``padding_value`` must be one of ``"zero"``, ``"nan"``, ``"inf"``, or ``"-inf"``.
+    """
+    return tle_semantic.make_partition_view(base, shape, strides, tile, padding_value, _semantic.builder)
+
+
+@builtin
+def make_strided_view(base, shape, strides, tile, traversal_strides, padding_value="zero", _semantic=None):
+    """Create a tiled pointer view whose origins advance by ``traversal_strides``.
+
+    ``padding_value`` must be one of ``"zero"``, ``"nan"``, ``"inf"``, or ``"-inf"``.
+    """
+    return tle_semantic.make_strided_view(base, shape, strides, tile, traversal_strides, padding_value,
+                                          _semantic.builder)
+
+
+@builtin
+def make_gather_scatter_view(base, shape, strides, tile, sparse_dim, padding_value="zero", bounds_check=False,
+                             _semantic=None):
+    """Create a pointer view with tensor-valued indices in selected dimensions.
+
+    ``padding_value`` must be one of ``"zero"``, ``"nan"``, ``"inf"``, or ``"-inf"``.
+    ``bounds_check`` is a compile-time boolean; see the TensorView lowering
+    documentation for its padding/skip semantics.
+    """
+    return tle_semantic.make_gather_scatter_view(base, shape, strides, tile, sparse_dim, padding_value, bounds_check,
+                                                 _semantic.builder)
+
+
+@builtin
 def tile_load(src, index=None, dst_space=None, _semantic=None, _generator=None) -> tensor:
     """Load a tile from an encoded tensor_view via tile.load."""
     return tle_semantic.tile_load(src, index, dst_space, _semantic.builder)
 
 
-@tl.builtin
+@builtin
 def tile_store(src, value=None, index=None, dst=None, src_space=None, _semantic=None, _generator=None):
     """Store a tile into an encoded tensor_view via tile.store."""
     tle_semantic.tile_store(src, dst, value, index, _semantic.builder, src_space)
@@ -751,6 +832,12 @@ __all__ = [
     "tile_gm_offset",
     "tile_cube_launch",
     "tile_cube_wait",
+    "tensor_view",
+    "tensor_view_type",
+    "make_tensor_view",
+    "make_partition_view",
+    "make_strided_view",
+    "make_gather_scatter_view",
     "tile_load",
     "tile_store",
     "tensor_to_tile",

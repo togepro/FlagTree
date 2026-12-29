@@ -33,6 +33,7 @@
 #include "ascend/include/CommonIRToHIVM/SimdScopeUtils.h"
 #include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
@@ -79,6 +80,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   });
   m.def("add_lane_vectorize", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::tile::createTritonLaneVectorize());
+  });
+
+  m.def("add_commonir_tv_ptr_legalize", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createCommonIRTvPtrLegalizePass());
   });
 
   m.def("add_commonir_to_hivm", [](mlir::PassManager &pm) {
@@ -497,7 +502,8 @@ void init_triton_ascend(py::module &&m) {
   m.def("load_dialects", [](mlir::MLIRContext &context) {
     mlir::DialectRegistry registry;
     registry.insert<mlir::triton::ascend::TritonAscendDialect,
-                    mlir::triton::tile::CommonIRDialect>();
+                    mlir::triton::tile::CommonIRDialect,
+                    mlir::triton::tv::TensorViewDialect>();
     // commonir-to-hivm is followed by the Inliner, which aborts unless the func
     // dialect's inliner interface is registered.
     mlir::func::registerInlinerExtension(registry);

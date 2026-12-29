@@ -379,6 +379,10 @@ macro(flagtree_configure_flir_dependency)
     include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
     add_subdirectory(third_party/flir/include/mlir-ext/Dialect/CommonIR)
     add_subdirectory(third_party/flir/lib/Dialect/CommonIR)
+    add_subdirectory(third_party/flir/include/triton-shared/Dialect/TensorView
+                     ${PROJECT_BINARY_DIR}/third_party/flir/include/triton-shared/Dialect/TensorView)
+    add_subdirectory(third_party/flir/lib/Dialect/TensorView
+                     ${PROJECT_BINARY_DIR}/third_party/flir/lib/Dialect/TensorView)
   endif()
 
   if(FLAGTREE_BACKEND STREQUAL "tsingmicro")

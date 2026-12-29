@@ -180,9 +180,31 @@ def tile_alloc(etype: tl.dtype, shape: List[tl.constexpr], address_space: addres
 
 
 def tile_copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, builder: ir.builder):
-    """Copy data using tile.copy."""
+    """Copy data using tile.copy (low-level raw helper, no route validation)."""
     shape = [scalar_constant(x, tl.int32, builder) for x in shape]
     builder.create_tile_copy(src.handle, dst.handle, [s.handle for s in shape], inter_no_alias)
+
+
+def copy_route(src, dst, inter_no_alias: bool, attrs: dict, quant_scale_handle, builder: ir.builder):
+    """Emit a route-aware tile.copy with Optional CopyParams attributes."""
+    builder.create_tile_copy_route(
+        src.handle,
+        dst.handle,
+        inter_no_alias,
+        attrs["cache_policy"],
+        bool(attrs["mx_scale"]),
+        bool(attrs["transpose"]),
+        attrs["bias_len"],
+        attrs["dma_mode"],
+        attrs["pre_quant"],
+        attrs["relu"],
+        quant_scale_handle,
+        attrs["split_channels"],
+        attrs["pad_c0"],
+        attrs["ub_split"],
+        attrs["ub_sub_block"],
+        attrs["atomic"],
+    )
 
 
 def tile_store_tensor(tensor: tl.tensor, dst: buffer, builder: ir.builder):
@@ -348,7 +370,149 @@ def tile_cube_wait(builder: ir.builder):
     builder.create_tile_cube_wait()
 
 
-# TensorView tile load/store helpers shared with the TLE TensorView frontend.
+# TensorView helpers shared with the TLE TensorView frontend.
+from ...tile import tensor_view as _tensor_view
+
+_UNBOUNDED_EXTENT = 2**63 - 1
+
+
+def _unwrap_outer_constexpr(value):
+    return value.value if isinstance(value, tl.constexpr) else value
+
+
+def _convert_extent_to_ir(elem, builder, is_shape=False):
+    """Convert one `shape`/`strides` entry to an i64 IR Value."""
+    elem = tl._unwrap_if_constexpr(elem)
+    if isinstance(elem, int):
+        assert -2**63 <= elem < 2**63, \
+            f"TensorView `shape`/`strides` are 64 bit, got {elem} which is out of range"
+        if is_shape and (not isinstance(elem, bool) and elem <= 0):
+            raise ValueError(f"TensorView `shape` dimensions must be positive, got {elem}")
+        return builder.get_int64(elem)
+    if isinstance(elem, tl.tensor):
+        return elem.handle
+    raise TypeError(f"Unsupported shape/strides element type: {type(elem)}")
+
+
+def _convert_extents_to_ir(list_like, builder, is_shape=False):
+    list_like = _unwrap_outer_constexpr(list_like)
+    if hasattr(list_like, "__iter__"):
+        return [_convert_extent_to_ir(elem, builder, is_shape) for elem in list_like]
+    return [_convert_extent_to_ir(list_like, builder, is_shape)]
+
+
+def _tv_static_extents(list_like):
+    list_like = _unwrap_outer_constexpr(list_like)
+    values = list(list_like) if hasattr(list_like, "__iter__") else [list_like]
+    out = []
+    for value in values:
+        try:
+            value = tl._unwrap_if_constexpr(value)
+        except Exception:
+            pass
+        out.append(value if isinstance(value, int) and not isinstance(value, bool) else None)
+    return tuple(out)
+
+
+def _tv_constants(values, name, expected_length=None):
+    values = _unwrap_outer_constexpr(values)
+    values = list(values) if hasattr(values, "__iter__") else [values]
+    values = [tl._unwrap_if_constexpr(value) for value in values]
+    if expected_length is not None and len(values) != expected_length:
+        raise ValueError(f"Expected {expected_length} entries in `{name}`, but got {len(values)}")
+    if not all(isinstance(value, int) for value in values):
+        raise ValueError(f"Expected constant integers in `{name}`")
+    return values
+
+
+def _tv_padding_value(value, element_ty):
+    value = tl._unwrap_if_constexpr(value)
+    if value not in ("zero", "nan", "inf", "-inf"):
+        raise ValueError("Expected `padding_value` to be one of: zero, nan, inf, -inf")
+    if value != "zero" and not element_ty.is_floating():
+        raise ValueError("Expected a floating-point TensorView for nan or infinity padding")
+    return value
+
+
+def _make_tensor_view(base, shape, strides, builder):
+    """Build the unencoded base view from a scalar pointer."""
+    if not base.type.is_ptr() or base.type.element_ty.is_block():
+        raise ValueError("Expected `base` to be a pointer type (but not a block pointer type or others)")
+    if base.type.element_ty == tl.int1:
+        semantic = tl_semantic.TritonSemantic(builder)
+        base = semantic.cast(base, tl.pointer_type(tl.int8, base.type.address_space))
+    static_shape = _tv_static_extents(shape)
+    static_strides = _tv_static_extents(strides)
+    shape = _convert_extents_to_ir(shape, builder, is_shape=True)
+    strides = _convert_extents_to_ir(strides, builder)
+    assert len(shape) == len(strides), "Expected `shape` and `strides` to have the same length"
+    handle = builder.create_tensor_view(base.handle, shape, strides)
+    return _tensor_view(handle, base.type.element_ty, len(shape), shape=static_shape, strides=static_strides)
+
+
+def make_tensor_view(base, shape, strides, builder):
+    """Create a base unencoded TensorView from a scalar pointer."""
+    return _make_tensor_view(base, shape, strides, builder)
+
+
+def make_partition_view(base, shape, strides, tile, padding_value, builder):
+    view = _make_tensor_view(base, shape, strides, builder)
+    tile = _tv_constants(tile, "tile", view.rank)
+    padding_value = _tv_padding_value(padding_value, view.dtype)
+    if not all(value > 0 for value in tile):
+        raise ValueError("Expected positive values in `tile`")
+    handle = builder.create_partition_view(view.handle, tile, padding_value)
+    return _tensor_view(handle, view.dtype, view.rank, "partition", tile, padding_value=padding_value,
+                        shape=view.shape, strides=view.strides)
+
+
+def make_strided_view(base, shape, strides, tile, traversal_strides, padding_value, builder):
+    view = _make_tensor_view(base, shape, strides, builder)
+    tile = _tv_constants(tile, "tile", view.rank)
+    traversal = _tv_constants(traversal_strides, "traversal_strides", view.rank)
+    padding_value = _tv_padding_value(padding_value, view.dtype)
+    if not all(value > 0 for value in tile + traversal):
+        raise ValueError("Expected positive values in `tile` and `traversal_strides`")
+    handle = builder.create_strided_view(view.handle, tile, traversal, padding_value)
+    return _tensor_view(handle, view.dtype, view.rank, "strided", tile, traversal, padding_value=padding_value,
+                        shape=view.shape, strides=view.strides)
+
+
+def _gather_scatter_shape(shape, sparse_dims, bounds_check):
+    shape = _unwrap_outer_constexpr(shape)
+    shape = list(shape) if hasattr(shape, "__iter__") else [shape]
+    resolved = []
+    for dim, extent in enumerate(shape):
+        if tl._unwrap_if_constexpr(extent) is not None:
+            resolved.append(extent)
+        elif dim not in sparse_dims:
+            raise ValueError(f"Expected `shape[{dim}]` to be given: only sparse dimensions may omit it")
+        elif bounds_check:
+            raise ValueError(f"Expected `shape[{dim}]` to be given when `bounds_check` is enabled")
+        else:
+            resolved.append(_UNBOUNDED_EXTENT)
+    return resolved
+
+
+def make_gather_scatter_view(base, shape, strides, tile, sparse_dim, padding_value, bounds_check, builder):
+    bounds_check = tl._unwrap_if_constexpr(bounds_check)
+    if not isinstance(bounds_check, bool):
+        raise ValueError("Expected `bounds_check` to be a constant boolean")
+    sparse_dims = _tv_constants(sparse_dim, "sparse_dim")
+    view = _make_tensor_view(base, _gather_scatter_shape(shape, sparse_dims, bounds_check), strides, builder)
+    tile = _tv_constants(tile, "tile", view.rank)
+    padding_value = _tv_padding_value(padding_value, view.dtype)
+    if not all(value > 0 for value in tile):
+        raise ValueError("Expected positive values in `tile`")
+    if not sparse_dims or len(set(sparse_dims)) != len(sparse_dims):
+        raise ValueError("Expected at least one unique dimension in `sparse_dim`")
+    if not all(0 <= value < view.rank for value in sparse_dims):
+        raise ValueError(f"Expected `sparse_dim` entries in [0, {view.rank})")
+    handle = builder.create_gather_scatter_view(view.handle, tile, sparse_dims, padding_value, bounds_check)
+    return _tensor_view(handle, view.dtype, view.rank, "gather_scatter", tile, (), sparse_dims, padding_value,
+                        bounds_check, shape=view.shape, strides=view.strides)
+
+
 def _convert_index_to_ir(elem, builder):
     elem = tl._unwrap_if_constexpr(elem)
     if isinstance(elem, int):
@@ -362,20 +526,64 @@ def _prepare_tv_indices(view, index, builder):
     tile = list(view.tile)
     rank = len(tile)
     assert rank > 0, "tensor_view has no encoding; use `make_partition_view` first"
-    idx = list(index)
+    index = _unwrap_outer_constexpr(index)
+    idx = list(index) if hasattr(index, "__iter__") else [index]
     assert len(idx) == rank, f"Expected {rank} entries in `index`, got {len(idx)}"
+    sparse_dims = getattr(view.type, "sparse_dims", ())
+    for dim, entry in enumerate(idx):
+        entry = _unwrap_outer_constexpr(entry)
+        if dim not in sparse_dims:
+            if isinstance(entry, tl.tensor) and len(entry.shape) != 0:
+                raise ValueError(
+                    f"Dense index for dimension {dim} must be scalar, got "
+                    f"tensor shape {entry.shape}")
+            if isinstance(entry, tl.tensor) and not entry.dtype.is_int():
+                raise ValueError(
+                    f"Dense index for dimension {dim} must have integer element "
+                    f"type, got {entry.dtype}")
+            continue
+        entry = tl._unwrap_if_constexpr(entry)
+        if not isinstance(entry, tl.tensor):
+            raise ValueError(f"Expected a tensor index for sparse dimension {dim}")
+        if not entry.dtype.is_int():
+            raise ValueError(
+                f"Sparse index for dimension {dim} must have integer element "
+                f"type, got {entry.dtype}")
+        shape = entry.shape
+        if not isinstance(shape, (tl.tuple, tuple, list)) or len(shape) != 1:
+            raise ValueError(
+                f"Sparse index for dimension {dim} must be a rank-1 tensor of "
+                f"length {tile[dim]}, got shape {shape}")
+        length = tl._unwrap_if_constexpr(shape[0])
+        if not isinstance(length, int) or isinstance(length, bool) or length != tile[dim]:
+            raise ValueError(
+                f"Sparse index for dimension {dim} must have static shape "
+                f"[{tile[dim]}], got {shape}")
     return [_convert_index_to_ir(i, builder) for i in idx], tile
 
 
 def _space_to_ir_attr(space, builder):
+    space = _unwrap_outer_constexpr(space)
     if space is None:
         get_null = getattr(builder, "dsa_get_null_attr", None)
         return get_null() if get_null is not None else None
     return space.to_ir(builder)
 
 
+def _require_ub_space(space, arg_name):
+    space = _unwrap_outer_constexpr(space)
+    if space is None:
+        return
+    real = getattr(space, "real_address_space", None)
+    name = getattr(real, "name", None) or getattr(space, "name", None)
+    normalized = str(name).lower() if name else str(space).lower()
+    if normalized != "ub":
+        raise ValueError(f"{arg_name} must be UB or None, got {space}")
+
+
 def tile_load(src, index, dst_space, builder):
     assert index is not None, "`index` is required"
+    _require_ub_space(dst_space, "dst_space")
     index_handles, tile = _prepare_tv_indices(src, index, builder)
     result_ty = tl.block_type(src.dtype, tile)
     space_attr = _space_to_ir_attr(dst_space, builder)
@@ -383,9 +591,26 @@ def tile_load(src, index, dst_space, builder):
     return tl.tensor(handle, result_ty)
 
 
+def _validate_tv_store_value(view, value):
+    if not isinstance(value, tl.tensor):
+        raise TypeError("tile.store value must be a tensor")
+    value_shape = tuple(tl._unwrap_shape(value.shape))
+    tile = tuple(view.tile)
+    if value_shape != tile:
+        raise ValueError(
+            f"tile.store value shape {list(value_shape)} does not match view "
+            f"tile shape {list(tile)}")
+    if value.dtype != view.dtype:
+        raise ValueError(
+            f"tile.store value dtype {value.dtype} does not match view dtype "
+            f"{view.dtype}")
+
+
 def tile_store(src, dst, value, index, builder, src_space=None):
     assert value is not None, "`value` is required"
     assert index is not None, "`index` is required"
+    _require_ub_space(src_space, "src_space")
     index_handles, _ = _prepare_tv_indices(src, index, builder)
+    _validate_tv_store_value(src, value)
     space_attr = _space_to_ir_attr(src_space, builder)
     builder.create_tile_store(value.handle, src.handle, index_handles, space_attr)

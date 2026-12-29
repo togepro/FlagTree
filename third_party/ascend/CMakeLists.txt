@@ -126,6 +126,7 @@ add_triton_plugin(TritonAscend
   TritonToLinalg
   BiShengIRScopeDialect
   BiShengIRHIVMDialect
+  TensorViewIR
   MLIRMemRefDialect
   MLIRTensorDialect
   MLIRBufferizationDialect

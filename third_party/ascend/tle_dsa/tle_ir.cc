@@ -11,6 +11,8 @@
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewBuilder.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 #endif
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -33,9 +35,13 @@ constexpr unsigned kIntegerAttrBitWidth = 64;
 #ifdef __TLE_DSA__
 // Convert an address-space attribute to a CommonIR MemorySpace enum. The DSA
 // layer passes a hivm::AddressSpaceAttr (from ascend's get_target_attribute);
-// decode it so buffers carry their real space (L1/L0A/...). Falls back to UB.
+// decode it so buffers carry their real space (L1/L0A/...). Unknown
+// spaces are rejected instead of silently becoming UB; a null attribute keeps
+// the default UB space.
 static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
   using MS = mlir::triton::tile::MemorySpace;
+  if (!attr)
+    return MS::UB;
 #ifndef __LLVM_MAJOR_VERSION_22_COMPATIBLE__
   if (auto as = attr.dyn_cast_or_null<mlir::hivm::AddressSpaceAttr>()) {
     switch (as.getAddressSpace()) {
@@ -51,8 +57,12 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     case mlir::hivm::AddressSpace::UB:
       return MS::UB;
+    case mlir::hivm::AddressSpace::BiasBUF:
+      return MS::BT;
+    case mlir::hivm::AddressSpace::FixBUF:
+      return MS::FB;
     default:
-      return MS::UB;
+      throw std::invalid_argument("unsupported HIVM address space attribute");
     }
   }
   // Legacy / string-based fallback.
@@ -70,6 +80,10 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     if (name == "UB")
       return MS::UB;
+    if (name == "BT")
+      return MS::BT;
+    if (name == "FB")
+      return MS::FB;
   }
 #else
   if (auto as = llvm::dyn_cast_or_null<mlir::hivm::AddressSpaceAttr>(attr)) {
@@ -86,8 +100,12 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     case mlir::hivm::AddressSpace::UB:
       return MS::UB;
+    case mlir::hivm::AddressSpace::BiasBUF:
+      return MS::BT;
+    case mlir::hivm::AddressSpace::FixBUF:
+      return MS::FB;
     default:
-      return MS::UB;
+      throw std::invalid_argument("unsupported HIVM address space attribute");
     }
   }
   // Legacy / string-based fallback.
@@ -105,9 +123,37 @@ static mlir::triton::tile::MemorySpace attrToMemSpace(Attribute attr) {
       return MS::L0C;
     if (name == "UB")
       return MS::UB;
+    if (name == "BT")
+      return MS::BT;
+    if (name == "FB")
+      return MS::FB;
   }
 #endif
-  return MS::UB;
+  throw std::invalid_argument("unsupported address space attribute");
+}
+
+// Build a CommonIR MemorySpaceAttr from a Python-supplied address-space
+// attribute. A null attribute yields a null MemorySpaceAttr, which the
+// lowering treats as UB; a non-null unknown attribute throws.
+static mlir::triton::tile::MemorySpaceAttr
+makeMemSpaceAttr(TritonOpBuilder &self, Attribute attr) {
+  if (!attr)
+    return mlir::triton::tile::MemorySpaceAttr();
+  return mlir::triton::tile::MemorySpaceAttr::get(self.getContext(),
+                                                  attrToMemSpace(attr));
+}
+
+static mlir::triton::tv::PaddingValue
+parseTensorViewPaddingValue(const std::string &value) {
+  if (value == "zero")
+    return mlir::triton::tv::PaddingValue::ZERO;
+  if (value == "nan")
+    return mlir::triton::tv::PaddingValue::NAN_VALUE;
+  if (value == "inf")
+    return mlir::triton::tv::PaddingValue::POS_INF;
+  if (value == "-inf")
+    return mlir::triton::tv::PaddingValue::NEG_INF;
+  throw py::value_error("unknown TensorView padding value: " + value);
 }
 
 #endif
@@ -443,7 +489,8 @@ void init_tle_dsa_ir(py::module &&m) {
   // Helper: load CommonIR dialect into context
   m.def("load_tile_dialects", [](MLIRContext &context) {
     DialectRegistry registry;
-    registry.insert<mlir::triton::tile::CommonIRDialect>();
+    registry.insert<mlir::triton::tile::CommonIRDialect,
+                    mlir::triton::tv::TensorViewDialect>();
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });
@@ -536,6 +583,100 @@ void init_tle_dsa_ir(py::module &&m) {
                            self.getBuilder().getBoolAttr(true));
              }
            })
+      // Route-aware tile.copy builder used by tle.dsa.copy. Optional arguments
+      // are passed as Python None from semantic.copy_route.
+      .def("create_tile_copy_route",
+           [](TritonOpBuilder &self, Value &src, Value &dst,
+              bool inter_no_alias,
+              std::optional<std::string> cache_policy,
+              bool mx_scale, bool transpose,
+              std::optional<int64_t> bias_len,
+              std::optional<std::string> dma_mode,
+              std::optional<std::string> pre_quant,
+              std::optional<std::string> relu,
+              std::optional<Value> quant_scale,
+              std::optional<bool> split_channels,
+              std::optional<bool> pad_c0,
+              std::optional<std::string> ub_split,
+              std::optional<std::string> ub_sub_block,
+              std::optional<std::string> atomic) -> void {
+             using namespace mlir::triton::tile;
+             auto *ctx = self.getBuilder().getContext();
+             auto bad = [](const std::string &what, const std::string &value) {
+               throw std::invalid_argument("unknown " + what + " '" + value + "'");
+             };
+             L2CachePolicyAttr cacheAttr;
+             if (cache_policy) {
+               auto v = symbolizeL2CachePolicy(*cache_policy);
+               if (!v) bad("cache_policy", *cache_policy);
+               cacheAttr = L2CachePolicyAttr::get(ctx, *v);
+             }
+             UnitAttr mxAttr = mx_scale ? UnitAttr::get(ctx) : UnitAttr();
+             UnitAttr transposeAttr = transpose ? UnitAttr::get(ctx) : UnitAttr();
+             IntegerAttr biasAttr;
+             if (bias_len)
+               biasAttr = self.getBuilder().getI64IntegerAttr(*bias_len);
+
+             DmaModeAttr dmaAttr;
+             if (dma_mode) {
+               auto v = symbolizeDmaMode(*dma_mode);
+               if (!v) bad("dma_mode", *dma_mode);
+               dmaAttr = DmaModeAttr::get(ctx, *v);
+             }
+             PreQuantModeAttr preQuantAttr;
+             if (pre_quant) {
+               auto v = symbolizePreQuantMode(*pre_quant);
+               if (!v) bad("pre_quant", *pre_quant);
+               preQuantAttr = PreQuantModeAttr::get(ctx, *v);
+             }
+             ReluModeAttr reluAttr;
+             if (relu) {
+               auto v = symbolizeReluMode(*relu);
+               if (!v) bad("relu", *relu);
+               reluAttr = ReluModeAttr::get(ctx, *v);
+             }
+             BoolAttr splitChannelsAttr;
+             if (split_channels)
+               splitChannelsAttr = self.getBuilder().getBoolAttr(*split_channels);
+             BoolAttr padC0Attr;
+             if (pad_c0)
+               padC0Attr = self.getBuilder().getBoolAttr(*pad_c0);
+             UBSplitModeAttr ubSplitAttr;
+             if (ub_split) {
+               auto v = symbolizeUBSplitMode(*ub_split);
+               if (!v) bad("ub_split", *ub_split);
+               ubSplitAttr = UBSplitModeAttr::get(ctx, *v);
+             }
+             SubBlockAttr subBlockAttr;
+             if (ub_sub_block) {
+               auto v = symbolizeSubBlock(*ub_sub_block);
+               if (!v) bad("ub_sub_block", *ub_sub_block);
+               subBlockAttr = SubBlockAttr::get(ctx, *v);
+             }
+             AtomicKindAttr atomicAttr;
+             if (atomic) {
+               auto v = symbolizeAtomicKind(*atomic);
+               if (!v) bad("atomic", *atomic);
+               atomicAttr = AtomicKindAttr::get(ctx, *v);
+             }
+             FixpipeParamsAttr fixpipeAttr;
+             if (dmaAttr || preQuantAttr || reluAttr || splitChannelsAttr ||
+                 padC0Attr || ubSplitAttr || subBlockAttr) {
+               fixpipeAttr = FixpipeParamsAttr::get(
+                   ctx, dmaAttr, preQuantAttr, reluAttr, splitChannelsAttr,
+                   padC0Attr, ubSplitAttr, subBlockAttr);
+             }
+             Value quantVal = quant_scale.value_or(Value());
+             auto op = self.create<mlir::triton::tile::CopyOp>(
+                 src, dst, mlir::ValueRange{}, quantVal,
+                 EngineAttr(), LayoutAttr(), NZLayoutAttr(), transposeAttr,
+                 StringAttr(), cacheAttr, mxAttr, biasAttr, atomicAttr,
+                 fixpipeAttr);
+             if (inter_no_alias) {
+               op->setAttr("inter_no_alias",
+                           self.getBuilder().getBoolAttr(true));
+             }
+           })
       // tile.subview — result buffer type = sizes + source elt/space
       .def("create_tile_subview",
            [](TritonOpBuilder &self, Value source, std::vector<Value> &offsets,
@@ -585,6 +726,147 @@ void init_tle_dsa_ir(py::module &&m) {
       .def("create_tile_store_tensor",
            [](TritonOpBuilder &self, Value &src, Value &dst) -> void {
              self.create<mlir::triton::tile::StoreTensorOp>(src, dst);
+           })
+      // tile.load — load from GM pointer into a tile tensor
+      .def("create_tile_load",
+           [](TritonOpBuilder &self, Value &src, Type resultTy) -> Value {
+             return self
+                 .create<mlir::triton::tile::LoadOp>(
+                     resultTy, src,
+                     /*indices=*/ValueRange{},
+                     /*engine=*/mlir::triton::tile::EngineAttr(),
+                     /*dst_space=*/mlir::triton::tile::MemorySpaceAttr())
+                 .getResult();
+           })
+      // tile.load — tensor_view + indices overload with explicit dst_space.
+      .def("create_tile_load",
+           [](TritonOpBuilder &self, Value &src, std::vector<Value> &indices,
+              Type resultTy, const Attribute &dstSpace) -> Value {
+             auto indexType = IndexType::get(self.getContext());
+             SmallVector<Value> castIndices;
+             for (auto &idx : indices) {
+               // Scalar coordinates lower to `index`; a tensor of
+               // gather/scatter coordinates is carried through unchanged.
+               if (idx.getType().isIndex() ||
+                   isa<RankedTensorType>(idx.getType())) {
+                 castIndices.push_back(idx);
+               } else {
+                 castIndices.push_back(
+                     self.create<arith::IndexCastOp>(indexType, idx));
+               }
+             }
+             auto spaceAttr = makeMemSpaceAttr(self, dstSpace);
+             return self
+                 .create<mlir::triton::tile::LoadOp>(
+                     resultTy, src, ValueRange(castIndices),
+                     /*engine=*/mlir::triton::tile::EngineAttr(),
+                     /*dst_space=*/spaceAttr)
+                 .getResult();
+           })
+      // tile.store — store a tile tensor to GM pointer
+      .def("create_tile_store",
+           [](TritonOpBuilder &self, Value &src, Value &dst) -> void {
+             self.create<mlir::triton::tile::StoreOp>(
+                 src, dst,
+                 /*indices=*/ValueRange{},
+                 /*engine=*/mlir::triton::tile::EngineAttr(),
+                 /*src_layout=*/mlir::triton::tile::LayoutAttr(),
+                 /*dst_layout=*/mlir::triton::tile::LayoutAttr(),
+                 /*comment=*/mlir::StringAttr(),
+                 /*src_space=*/mlir::triton::tile::MemorySpaceAttr());
+           })
+      // tile.store — tensor_view + indices overload with explicit src_space.
+      .def("create_tile_store",
+           [](TritonOpBuilder &self, Value &src, Value &dst,
+              std::vector<Value> &indices, const Attribute &srcSpace) -> void {
+             auto indexType = IndexType::get(self.getContext());
+             SmallVector<Value> castIndices;
+             for (auto &idx : indices) {
+               // Scalar coordinates lower to `index`; a tensor of
+               // gather/scatter coordinates is carried through unchanged.
+               if (idx.getType().isIndex() ||
+                   isa<RankedTensorType>(idx.getType())) {
+                 castIndices.push_back(idx);
+               } else {
+                 castIndices.push_back(
+                     self.create<arith::IndexCastOp>(indexType, idx));
+               }
+             }
+             auto spaceAttr = makeMemSpaceAttr(self, srcSpace);
+             self.create<mlir::triton::tile::StoreOp>(
+                 src, dst, ValueRange(castIndices),
+                 /*engine=*/mlir::triton::tile::EngineAttr(),
+                 /*src_layout=*/mlir::triton::tile::LayoutAttr(),
+                 /*dst_layout=*/mlir::triton::tile::LayoutAttr(),
+                 /*comment=*/mlir::StringAttr(),
+                 /*src_space=*/spaceAttr);
+           })
+      //===----------------------------------------------------------------===//
+      // Direct-construction API for `tle.tensor_view`. The tile.load /
+      // tile.store overloads above are what access these views.
+      //===----------------------------------------------------------------===//
+      .def("create_tensor_view",
+           [](TritonOpBuilder &self, Value base, std::vector<Value> shape,
+              std::vector<Value> strides) -> Value {
+             FailureOr<Value> view = mlir::triton::tv::createTensorViewBase(
+                 self.getBuilder(), self.getLastLoc(), base, shape, strides);
+             if (failed(view))
+               throw py::value_error(
+                   "TensorView base pointers must not contain pointer offsets");
+             return *view;
+           })
+      .def("create_partition_view",
+           [](TritonOpBuilder &self, Value view, std::vector<int64_t> tile,
+              std::string paddingValue) -> Value {
+             return mlir::triton::tv::createPartitionView(
+                 self.getBuilder(), self.getLastLoc(), view, tile,
+                 parseTensorViewPaddingValue(paddingValue));
+           })
+      .def("create_strided_view",
+           [](TritonOpBuilder &self, Value view, std::vector<int64_t> tile,
+              std::vector<int64_t> traversalStrides,
+              std::string paddingValue) -> Value {
+             return mlir::triton::tv::createStridedView(
+                 self.getBuilder(), self.getLastLoc(), view, tile,
+                 traversalStrides, parseTensorViewPaddingValue(paddingValue));
+           })
+      .def("create_gather_scatter_view",
+           [](TritonOpBuilder &self, Value view, std::vector<int64_t> tile,
+              std::vector<int64_t> sparseDims, std::string paddingValue,
+              bool boundsCheck) -> Value {
+             return mlir::triton::tv::createGatherScatterView(
+                 self.getBuilder(), self.getLastLoc(), view, tile, sparseDims,
+                 parseTensorViewPaddingValue(paddingValue), boundsCheck);
+           })
+      // Build the TensorView type used across IR boundaries.
+      .def("get_tensor_view_ty",
+           [](TritonOpBuilder &self, Type elementType, int64_t rank,
+              std::string viewKind, std::vector<int64_t> tile,
+              std::vector<int64_t> traversalStrides,
+              std::vector<int64_t> sparseDims, std::string paddingValue,
+              bool boundsCheck) -> Type {
+             llvm::SmallVector<int64_t> dynShape(rank, ShapedType::kDynamic);
+             llvm::SmallVector<int64_t> dynStrides(rank, ShapedType::kDynamic);
+             Attribute encoding;
+             mlir::triton::tv::PaddingValue padding =
+                 parseTensorViewPaddingValue(paddingValue);
+             if (viewKind == "partition") {
+               encoding = mlir::triton::tv::PartitionViewAttr::get(
+                   self.getBuilder().getContext(), tile, padding);
+             } else if (viewKind == "strided") {
+               encoding = mlir::triton::tv::StridedViewAttr::get(
+                   self.getBuilder().getContext(), tile, traversalStrides,
+                   padding);
+             } else if (viewKind == "gather_scatter") {
+               encoding = mlir::triton::tv::GatherScatterViewAttr::get(
+                   self.getBuilder().getContext(), tile, sparseDims, padding,
+                   boundsCheck);
+             } else if (!viewKind.empty()) {
+               throw py::value_error("unknown TensorView encoding: " +
+                                     viewKind);
+             }
+             return mlir::triton::tv::TensorViewType::get(dynShape, elementType,
+                                                          dynStrides, encoding);
            })
       // tile.set_flag
       .def("create_tile_set_flag",

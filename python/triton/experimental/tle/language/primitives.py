@@ -132,7 +132,11 @@ TLE_PRIMITIVES = frozenset({
     "dim",
     "make_tensor_view",
     "make_partition_view",
+    "make_strided_view",
+    "make_gather_scatter_view",
     "make_view",
+    "tile_load",
+    "tile_store",
     
     # TLE-Lite (tileir): simd
     "vload",

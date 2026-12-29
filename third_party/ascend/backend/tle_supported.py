@@ -30,6 +30,8 @@ TLE_SUPPORTED_PRIMITIVES = [
     "make_strided_view",
     "make_gather_scatter_view",
     "make_view",
+    "tile_load",
+    "tile_store",
     # 3.5 CommonIR DSA surface.
     "dsa.pipeline",
     "dsa.parallel",

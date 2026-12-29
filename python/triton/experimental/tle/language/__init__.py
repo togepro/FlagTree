@@ -132,8 +132,15 @@ def __getattr__(name):
         from .dsa.ascend import compat
         return getattr(compat, name)
     if name in _LEGACY_LANGUAGE_TYPES:
-        return getattr(_language, name)
-    if name in {"tile_load", "tile_store"}:
+        if hasattr(_language, name):
+            return getattr(_language, name)
+        if FLAGTREE_BACKEND == "ascend":
+            from . import tile
+            return getattr(tile, name)
+    if name in {
+            "make_tensor_view", "make_partition_view", "make_strided_view", "make_gather_scatter_view", "tile_load",
+            "tile_store"
+    } and FLAGTREE_BACKEND == "ascend":
         from . import dsa
         return getattr(dsa, name)
     if name not in _EXTENSION_APIS:
@@ -188,10 +195,11 @@ __all__ = [
     "GroupKind",
 ]
 
-if hasattr(_language, "tensor_view_type"):
+if FLAGTREE_BACKEND == "ascend" or hasattr(_language, "tensor_view_type"):
     __all__.extend([
         "tensor_view_type",
         "tensor_view",
+        "make_tensor_view",
         "make_partition_view",
         "make_strided_view",
         "make_gather_scatter_view",

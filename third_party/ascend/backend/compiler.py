@@ -485,6 +485,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         pm.enable_debug()
         if metadata.get("tle_explicit_simd"):
             # Preserve the tensor chain before the general Triton rewrites.
+            ascend.passes.ttir.add_commonir_tv_ptr_legalize(pm)
             ascend.passes.ttir.add_commonir_to_hivm(pm)
         if distributed is not None:
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
@@ -503,6 +504,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         # commonir: fold tile.* ops away before the linalg lowering, which does
         # not know the CommonIR dialect. Followed by the inliner because the
         # lowering can leave unresolved !tile.buf function signatures.
+        ascend.passes.ttir.add_commonir_tv_ptr_legalize(pm)
         ascend.passes.ttir.add_commonir_to_hivm(pm)
         passes.common.add_inliner(pm)
         passes.common.add_canonicalizer(pm)
@@ -514,6 +516,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         # commonir: a second run, since the linalg lowering can reintroduce
         # tile.* ops from buffer-typed values.
+        ascend.passes.ttir.add_commonir_tv_ptr_legalize(pm)
         ascend.passes.ttir.add_commonir_to_hivm(pm)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
